@@ -8,6 +8,10 @@ a patch release only fixes them.
 
 ### Changed
 
+- `Game::debug_set_hand()` moves cards in place (~5x faster, zero allocations when warmed) and
+  `Rng` shares its seed cache and stream map copy-on-write (`Rng` shrinks from 352 B to 56 B,
+  speeding up `Game::clone` and `Game::clone_from` by ~25%). Behaviour and float bit identity
+  are unchanged.
 - `Game::snapshot()`, `Game::from_snapshot()`, and `canon::digest()` run faster with far fewer
   allocations (about 3.3x faster export, 3.8x faster import, and 1.1x faster isolated digest
   with a single 64-byte heap allocation). Snapshots, errors, and state hashes are unchanged.

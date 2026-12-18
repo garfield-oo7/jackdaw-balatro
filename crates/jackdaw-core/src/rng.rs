@@ -15,6 +15,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
 use crate::lua;
 
@@ -495,17 +496,26 @@ pub enum RollBound {
     High,
 }
 
-/// `G.GAME.pseudorandom`: the run seed and one state per named stream.
-#[derive(Debug)]
-pub struct Rng {
-    seed: String,
-    hashed_seed: f64,
-    streams: StreamMap,
+/// Immutable seed plus its lazily-populated `pseudohash_tail` cache, shared across clones via
+/// `Arc` so cloning a `Game` does not allocate or copy the 256-byte tail table.
+#[derive(Clone, Debug)]
+struct SeedCache {
+    seed: Box<str>,
     /// `pseudohash_tail(seed, n)` for each key length `n` already met (bit `n` of
     /// `tails_known`): a new stream hashes only its key. Derived from the seed, so not part of
     /// the state.
     tails: [f64; TAILS],
     tails_known: u32,
+}
+
+/// `G.GAME.pseudorandom`: the run seed and one state per named stream.
+#[derive(Debug)]
+pub struct Rng {
+    seed_cache: Arc<SeedCache>,
+    hashed_seed: f64,
+    /// Shared copy-on-write across clones: trial plays that do not draw from RNG clone the
+    /// stream map in O(1) without allocating or copying the hash table.
+    streams: Arc<StreamMap>,
     /// Hashes of streams not started yet, worked out ahead ([`Rng::prime`]); empty between
     /// steps.
     primed: Vec<(StreamKey, f64)>,
@@ -516,23 +526,18 @@ pub struct Rng {
 impl Clone for Rng {
     fn clone(&self) -> Rng {
         Rng {
-            seed: self.seed.clone(),
+            seed_cache: Arc::clone(&self.seed_cache),
             hashed_seed: self.hashed_seed,
-            streams: self.streams.clone(),
-            tails: self.tails,
-            tails_known: self.tails_known,
+            streams: Arc::clone(&self.streams),
             primed: self.primed.clone(),
             bound: self.bound,
         }
     }
 
-    /// Keeps the seed's and the stream table's allocations.
     fn clone_from(&mut self, source: &Rng) {
-        self.seed.clone_from(&source.seed);
+        self.seed_cache = Arc::clone(&source.seed_cache);
         self.hashed_seed = source.hashed_seed;
-        self.streams.clone_from(&source.streams);
-        self.tails = source.tails;
-        self.tails_known = source.tails_known;
+        self.streams = Arc::clone(&source.streams);
         self.primed.clone_from(&source.primed);
         self.bound = source.bound;
     }
@@ -540,9 +545,9 @@ impl Clone for Rng {
 
 impl PartialEq for Rng {
     fn eq(&self, other: &Rng) -> bool {
-        self.seed == other.seed
+        self.seed_cache.seed == other.seed_cache.seed
             && self.hashed_seed.to_bits() == other.hashed_seed.to_bits()
-            && self.streams == other.streams
+            && *self.streams == *other.streams
     }
 }
 
@@ -550,12 +555,14 @@ impl Rng {
     /// A fresh RNG for a run seeded with `seed` (`G.GAME.pseudorandom = {seed, hashed_seed}`).
     pub fn new(seed: &str) -> Self {
         Self {
-            seed: seed.to_owned(),
+            seed_cache: Arc::new(SeedCache {
+                seed: seed.into(),
+                tails: [0.0; TAILS],
+                tails_known: 0,
+            }),
             hashed_seed: pseudohash(seed.as_bytes()),
             // A run starts a few dozen streams.
-            streams: StreamMap::with_capacity_and_hasher(32, Default::default()),
-            tails: [0.0; TAILS],
-            tails_known: 0,
+            streams: Arc::new(StreamMap::with_capacity_and_hasher(32, Default::default())),
             primed: Vec::new(),
             bound: None,
         }
@@ -564,21 +571,25 @@ impl Rng {
     /// Rebuild an RNG from saved state (`seed`, `hashed_seed`, stream values).
     pub fn from_parts(seed: String, hashed_seed: f64, streams: HashMap<String, f64>) -> Self {
         Self {
-            seed,
+            seed_cache: Arc::new(SeedCache {
+                seed: seed.into_boxed_str(),
+                tails: [0.0; TAILS],
+                tails_known: 0,
+            }),
             hashed_seed,
-            streams: streams
-                .iter()
-                .map(|(k, &v)| (StreamKey::new(k.as_bytes()), v))
-                .collect(),
-            tails: [0.0; TAILS],
-            tails_known: 0,
+            streams: Arc::new(
+                streams
+                    .iter()
+                    .map(|(k, &v)| (StreamKey::new(k.as_bytes()), v))
+                    .collect(),
+            ),
             primed: Vec::new(),
             bound: None,
         }
     }
 
     pub fn seed_str(&self) -> &str {
-        &self.seed
+        &self.seed_cache.seed
     }
 
     pub fn hashed_seed(&self) -> f64 {
@@ -604,7 +615,7 @@ impl Rng {
     pub fn seed<K: AsRef<[u8]> + ?Sized>(&mut self, key: &K) -> f64 {
         let key = key.as_ref();
         let hashed = self.hashed_seed;
-        if let Some(state) = self.streams.get_mut(key) {
+        if let Some(state) = Arc::make_mut(&mut self.streams).get_mut(key) {
             *state = advance(*state);
             return lua::div(lua::add(*state, hashed), 2.0);
         }
@@ -617,7 +628,7 @@ impl Rng {
             }
         };
         let state = advance(hash);
-        self.streams.insert(StreamKey::new(key), state);
+        Arc::make_mut(&mut self.streams).insert(StreamKey::new(key), state);
         lua::div(lua::add(state, hashed), 2.0)
     }
 
@@ -625,11 +636,13 @@ impl Rng {
     /// run seed's own hash is worked out in the same batch.
     pub fn new_primed(seed: &str, keys: &[&str]) -> Self {
         let mut rng = Self {
-            seed: seed.to_owned(),
+            seed_cache: Arc::new(SeedCache {
+                seed: seed.into(),
+                tails: [0.0; TAILS],
+                tails_known: 0,
+            }),
             hashed_seed: 0.0,
-            streams: StreamMap::with_capacity_and_hasher(32, Default::default()),
-            tails: [0.0; TAILS],
-            tails_known: 0,
+            streams: Arc::new(StreamMap::with_capacity_and_hasher(32, Default::default())),
             primed: Vec::new(),
             bound: None,
         };
@@ -661,7 +674,6 @@ impl Rng {
         }
         let fresh = &fresh[..n];
         // The seed halves of the lengths not met yet (an empty key's is the seed's hash).
-        let seed = std::mem::take(&mut self.seed);
         let mut lengths = [0usize; MAX];
         let mut m = 0;
         if hash_seed {
@@ -669,28 +681,37 @@ impl Rng {
         }
         for k in fresh {
             let n = k.len();
-            if self.tails_known & (1 << n) == 0 && !lengths[..m].contains(&n) {
+            if self.seed_cache.tails_known & (1 << n) == 0 && !lengths[..m].contains(&n) {
                 lengths[m] = n;
                 m += 1;
             }
         }
-        let mut lanes = [Lane::new(1.0, &[], 0); MAX];
-        for (lane, &n) in lanes.iter_mut().zip(&lengths[..m]) {
-            *lane = Lane::new(1.0, seed.as_bytes(), n);
+        if m > 0 {
+            let mut results = [0.0f64; MAX];
+            {
+                let mut lanes = [Lane::new(1.0, &[], 0); MAX];
+                let seed_bytes = self.seed_cache.seed.as_bytes();
+                for (lane, &n) in lanes.iter_mut().zip(&lengths[..m]) {
+                    *lane = Lane::new(1.0, seed_bytes, n);
+                }
+                hash_steps_many(&mut lanes[..m]);
+                for (dst, lane) in results[..m].iter_mut().zip(&lanes[..m]) {
+                    *dst = lane.num;
+                }
+            }
+            let cache = Arc::make_mut(&mut self.seed_cache);
+            for (&n, &num) in lengths[..m].iter().zip(&results[..m]) {
+                cache.tails[n] = num;
+                cache.tails_known |= 1 << n;
+            }
+            if hash_seed {
+                self.hashed_seed = cache.tails[0];
+            }
         }
-        hash_steps_many(&mut lanes[..m]);
-        for (&n, lane) in lengths[..m].iter().zip(&lanes[..m]) {
-            self.tails[n] = lane.num;
-            self.tails_known |= 1 << n;
-        }
-        if hash_seed {
-            self.hashed_seed = self.tails[0];
-        }
-        self.seed = seed;
         // The key halves.
         let mut lanes = [Lane::new(1.0, &[], 0); MAX];
         for (lane, k) in lanes.iter_mut().zip(fresh) {
-            *lane = Lane::new(self.tails[k.len()], k, 0);
+            *lane = Lane::new(self.seed_cache.tails[k.len()], k, 0);
         }
         hash_steps_many(&mut lanes[..n]);
         self.primed.clear();
@@ -709,13 +730,14 @@ impl Rng {
 
     /// `pseudohash_tail(seed, n)`, from the cache when a key of this length came before.
     fn tail(&mut self, n: usize) -> f64 {
-        if n < TAILS && self.tails_known & (1 << n) != 0 {
-            return self.tails[n];
+        if n < TAILS && self.seed_cache.tails_known & (1 << n) != 0 {
+            return self.seed_cache.tails[n];
         }
-        let tail = pseudohash_tail(self.seed.as_bytes(), n);
+        let tail = pseudohash_tail(self.seed_cache.seed.as_bytes(), n);
         if n < TAILS {
-            self.tails[n] = tail;
-            self.tails_known |= 1 << n;
+            let cache = Arc::make_mut(&mut self.seed_cache);
+            cache.tails[n] = tail;
+            cache.tails_known |= 1 << n;
         }
         tail
     }
@@ -938,6 +960,12 @@ mod tests {
             ]
         );
         assert_eq!(Tw223::seeded(s).random_range(1, 52), 52);
+    }
+
+    #[test]
+    fn cloned_nan_stream_remains_unequal() {
+        let r = Rng::from_parts("S".into(), 0.5, HashMap::from([("x".into(), f64::NAN)]));
+        assert_ne!(r, r.clone());
     }
 
     #[test]
