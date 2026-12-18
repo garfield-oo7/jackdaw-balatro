@@ -6,6 +6,12 @@ a patch release only fixes them.
 
 ## Unreleased
 
+## [1.3.1] - 2026-12-18
+
+Performance release on the maintained `garfield-oo7/jackdaw-balatro` fork. Every run plays
+identically to 1.3.0 with bit-identical scores, observations, masks, snapshots, and state
+hashes.
+
 ### Changed
 
 - `Areas` shares its card arena copy-on-write with inline small area lists and a compact
