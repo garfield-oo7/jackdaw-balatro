@@ -1751,6 +1751,63 @@ impl Areas {
         self.lists[AreaId::Deck as usize] = deck;
     }
 
+    /// Move cards at strictly ascending hand positions `sorted_pos` from `Hand` to `Discard`,
+    /// marking `ability.discarded = true` and `facing = Back` in one pass.
+    pub(crate) fn discard_from_hand_positions(&mut self, sorted_pos: &[usize]) {
+        let mut hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
+        let mut discard = std::mem::take(&mut self.lists[AreaId::Discard as usize]);
+        let mut take_mask = 0u64;
+        if self.ov_mask == 0
+            && let Some(cards) = Arc::get_mut(&mut self.cards)
+        {
+            for &pos in sorted_pos {
+                let slot = hand.as_slice()[pos];
+                let c = &mut cards[slot as usize];
+                c.ability.discarded = true;
+                c.facing = Facing::Back;
+                self.home[slot as usize] = AreaId::Discard as u8;
+                discard.push(slot);
+                if pos < 64 {
+                    take_mask |= 1u64 << pos;
+                }
+            }
+        } else {
+            self.reserve_ov_for(sorted_pos.len() * 2);
+            for &pos in sorted_pos {
+                let slot = hand.as_slice()[pos];
+                let c = self.card_slot_mut(slot as usize);
+                c.ability.discarded = true;
+                c.facing = Facing::Back;
+                self.home[slot as usize] = AreaId::Discard as u8;
+                discard.push(slot);
+                if pos < 64 {
+                    take_mask |= 1u64 << pos;
+                }
+            }
+        }
+        if hand.len() <= 64 {
+            let mut idx = 0usize;
+            hand.retain(|_| {
+                let keep = (take_mask & (1u64 << idx)) == 0;
+                idx += 1;
+                keep
+            });
+        } else {
+            let mut cur = 0usize;
+            let mut pi = 0usize;
+            hand.retain(|_| {
+                let drop = pi < sorted_pos.len() && sorted_pos[pi] == cur;
+                if drop {
+                    pi += 1;
+                }
+                cur += 1;
+                !drop
+            });
+        }
+        self.lists[AreaId::Hand as usize] = hand;
+        self.lists[AreaId::Discard as usize] = discard;
+    }
+
     /// Clear `ability.forced_selection` on every playing card.
     pub(crate) fn clear_forced_selection(&mut self) {
         if !self.maybe_forced {

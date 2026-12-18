@@ -466,17 +466,20 @@ impl Game {
         self.gs.areas.play_from_hand_positions(sorted_pos);
         // Match the pre-scoring per-frame `Card:update` pass (including `deck_limit` refresh
         // before cards are drawn from the deck).
-        if self.has_update_cards() {
+        let had_update = self.has_update_cards();
+        let non_playing_before = self.gs.areas.jokers().len() + self.gs.areas.consumables().len();
+        let next_sort_before = self.gs.sim.next_sort_id;
+        if had_update {
             self.update_cards();
         } else {
-            self.rt.areas.deck_limit = self
-                .rt
-                .areas
-                .deck_limit
-                .max(self.gs.areas.deck().len() as f64);
+            self.update_deck_limit();
         }
 
         let deferred_chips = self.evaluate_play_inner(true);
+        let needs_update = had_update
+            || self.gs.sim.next_sort_id != next_sort_before
+            || (self.gs.areas.jokers().len() + self.gs.areas.consumables().len())
+                != non_playing_before;
         let any_gone = self
             .gs
             .areas
@@ -496,12 +499,20 @@ impl Game {
                 || self.gs.current_round.hands_left < 1.0
             {
                 self.set_state(LuaState::NewRound, false);
-                self.update_cards();
+                if needs_update {
+                    self.update_cards();
+                } else {
+                    self.update_deck_limit();
+                }
                 return false;
             }
             if self.hand_limit() <= 0.0 && self.gs.areas.hand().is_empty() {
                 self.set_state(LuaState::GameOver, false);
-                self.update_cards();
+                if needs_update {
+                    self.update_cards();
+                } else {
+                    self.update_deck_limit();
+                }
                 return false;
             }
             let deck = self.gs.areas.deck().len() as i64;
@@ -517,11 +528,19 @@ impl Game {
             }
             if !self.gs.areas.hand().is_empty() || !self.gs.areas.deck().is_empty() {
                 self.set_state(LuaState::SelectingHand, true);
-                self.update_cards();
+                if needs_update {
+                    self.update_cards();
+                } else {
+                    self.update_deck_limit();
+                }
                 return true;
             }
             self.set_state(LuaState::SelectingHand, false);
-            self.update_cards();
+            if needs_update {
+                self.update_cards();
+            } else {
+                self.update_deck_limit();
+            }
             return false;
         }
         // Fallback: preserve exact queue order `[AfterPlay, StateIncomplete, <events queued by
@@ -531,6 +550,54 @@ impl Game {
         }
         self.rt.queue.push_front(Event::StateIncomplete);
         self.rt.queue.push_front(Event::AfterPlay);
+        false
+    }
+
+    /// Fast path for `Action::Discard` on non-boss/disabled blinds with no discard jokers,
+    /// Purple Seals, modifiers, or tags. Returns `true` when fully settled into `SelectingHand`.
+    pub(crate) fn discard_fast(&mut self, sorted_pos: &[usize]) -> bool {
+        if let Some(b) = self.gs.blind.as_mut()
+            && !b.disabled
+        {
+            b.triggered = false;
+        }
+        self.clear_forced_selection();
+        if self.trace.enabled {
+            let hand = self.gs.areas.hand();
+            let mut ids = crate::area::Ids::from_slice(&[]);
+            for &pos in sorted_pos {
+                ids.push(hand[pos].sort_id);
+            }
+            self.trace_discard(&ids, false);
+        }
+        self.gs.areas.discard_from_hand_positions(sorted_pos);
+        // Match the queued path's pre-draw per-frame `deck_limit` refresh before `Deck` shrinks.
+        self.update_deck_limit();
+        self.ease_discard_now(-1.0);
+        self.gs.current_round.discards_used += 1.0;
+        if self.hand_limit() <= 0.0 && self.gs.areas.hand().is_empty() {
+            self.set_state(LuaState::GameOver, false);
+            self.update_cards();
+            return false;
+        }
+        let deck = self.gs.areas.deck().len() as i64;
+        let space = deck
+            .min(self.hand_limit() as i64 - self.gs.areas.hand().len() as i64)
+            .max(0) as usize;
+        if space > 0 {
+            self.gs.areas.draw_deck_to_hand_fast(space, false);
+            self.sort_hand();
+        }
+        if let Some(b) = self.gs.blind.as_mut() {
+            b.prepped = false;
+        }
+        if !self.gs.areas.hand().is_empty() || !self.gs.areas.deck().is_empty() {
+            self.set_state(LuaState::SelectingHand, true);
+            self.update_cards();
+            return true;
+        }
+        self.set_state(LuaState::SelectingHand, false);
+        self.update_cards();
         false
     }
 

@@ -173,16 +173,21 @@ pub(crate) const HOOK_DESTROYING: u16 = 1 << 6;
 pub(crate) const HOOK_REMOVE_CARDS: u16 = 1 << 7;
 pub(crate) const HOOK_DEBUFFED: u16 = 1 << 8;
 pub(crate) const HOOK_AFTER: u16 = 1 << 9;
-const HOOK_ALL: u16 = (1 << 10) - 1;
+pub(crate) const HOOK_DISCARD: u16 = 1 << 10;
+const HOOK_ALL: u16 = (1 << 11) - 1;
 
-/// Scoring hooks for a joker center key. Any joker not listed only reacts outside scoring or
-/// during `JokerMain` (which always runs).
+/// Scoring and discard hooks for a joker center key. Any joker not listed only reacts outside
+/// scoring/discards or during `JokerMain` (which always runs).
 fn score_hooks_for(key: &str) -> u16 {
     match key {
         "j_blueprint" | "j_brainstorm" => HOOK_ALL,
         // Kind::Before
-        "j_ride_the_bus" | "j_space" | "j_runner" | "j_square" | "j_trousers" | "j_green_joker"
-        | "j_obelisk" | "j_midas_mask" | "j_vampire" | "j_dna" | "j_todo_list" => HOOK_BEFORE,
+        "j_ride_the_bus" | "j_space" | "j_runner" | "j_square" | "j_trousers" | "j_obelisk"
+        | "j_midas_mask" | "j_vampire" | "j_dna" | "j_todo_list" => HOOK_BEFORE,
+        "j_green_joker" => HOOK_BEFORE | HOOK_DISCARD,
+        // Kind::PreDiscard / Kind::Discard
+        "j_burnt" | "j_faceless" | "j_mail" | "j_trading" | "j_castle" | "j_hit_the_road"
+        | "j_ramen" | "j_yorick" => HOOK_DISCARD,
         // Kind::Repetition (Play)
         "j_hack" | "j_dusk" | "j_sock_and_buskin" | "j_hanging_chad" => HOOK_REP_PLAY,
         "j_selzer" => HOOK_REP_PLAY | HOOK_AFTER,
@@ -531,6 +536,14 @@ mod tests {
             "j_caino",
             "j_matador",
             "j_ice_cream",
+            "j_burnt",
+            "j_faceless",
+            "j_mail",
+            "j_trading",
+            "j_castle",
+            "j_hit_the_road",
+            "j_ramen",
+            "j_yorick",
         ];
         for &key in HOOKED_KEYS {
             let c = jackdaw_data::center_by_key(key)
