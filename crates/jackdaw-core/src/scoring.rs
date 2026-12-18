@@ -8,10 +8,10 @@ use crate::area::Ids;
 use crate::card::Card;
 use crate::event::Event;
 use crate::game::Game;
-use crate::hand_eval::{EvalCard, EvalCards, EvalFlags, HandType, PokerHands, get_poker_hand_info};
+use crate::hand_eval::{EvalCard, EvalCards, EvalFlags, HandType, PokerHands};
 use crate::joker::{
     Ctx, HOOK_AFTER, HOOK_BEFORE, HOOK_DEBUFFED, HOOK_DESTROYING, HOOK_IND_HAND, HOOK_IND_PLAY,
-    HOOK_OTHER_JOKER, HOOK_REMOVE_CARDS, HOOK_REP_HAND, HOOK_REP_PLAY, Kind,
+    HOOK_OTHER_JOKER, HOOK_REMOVE_CARDS, HOOK_REP_HAND, HOOK_REP_PLAY, HOOK_USES_HANDS, Kind,
 };
 use crate::lua;
 use crate::state::LastScore;
@@ -266,7 +266,7 @@ impl Game {
         ctx.full_hand = &s.full_hand;
         ctx.scoring_hand = &s.scoring_hand;
         ctx.scoring_name = Some(s.text);
-        ctx.poker_hands = Some(&s.poker_hands);
+        ctx.poker_hands = s.poker_hands.as_ref();
         ctx
     }
 
@@ -309,19 +309,9 @@ impl Game {
                 }
             }
         }
-        let eval_cards: EvalCards = self
-            .gs
-            .areas
-            .play()
-            .iter()
-            .map(|c| EvalCard {
-                id: c.get_id(),
-                flush_suits: c.flush_suits(smeared),
-                nominal: c.get_nominal(false),
-            })
-            .collect();
-        let info = get_poker_hand_info(
-            &eval_cards,
+        let info = crate::hand_eval::get_poker_hand_summary_from_cards(
+            self.gs.areas.play(),
+            smeared,
             EvalFlags {
                 four_fingers,
                 shortcut,
@@ -339,6 +329,21 @@ impl Game {
         let mut scoring = Ids::from_slice(&[]);
         if splash {
             scoring = full_hand.clone();
+        } else if full_hand.len() <= 8 {
+            let mut mask = 0u8;
+            for &i in info.scoring.as_slice() {
+                mask |= 1u8 << i;
+            }
+            for (i, c) in self.gs.areas.play().iter().enumerate() {
+                if c.is_stone() {
+                    mask |= 1u8 << i;
+                }
+            }
+            for (i, &id) in full_hand.iter().enumerate() {
+                if (mask & (1u8 << i)) != 0 {
+                    scoring.push(id);
+                }
+            }
         } else {
             for &i in info.scoring.as_slice() {
                 scoring.push(full_hand[i as usize]);
@@ -350,11 +355,12 @@ impl Game {
             }
             scoring.sort_by_key(|id| full_hand.iter().position(|p| p == id));
         }
+        let poker_hands = (hooks & HOOK_USES_HANDS != 0).then(|| PokerHands::from_mask(info.mask));
         let s = Scoring {
             full_hand,
             scoring_hand: scoring,
             text,
-            poker_hands: info.poker_hands,
+            poker_hands,
         };
         let full_hand = &s.full_hand;
         let scoring = &s.scoring_hand;
@@ -369,7 +375,7 @@ impl Game {
 
         let mut mult;
         let mut hand_chips;
-        let debuffed = self.blind_debuff_hand(full_hand.len(), &info.poker_hands, text, false);
+        let debuffed = self.blind_debuff_hand(full_hand.len(), info.mask, text, false);
         if !debuffed {
             if hooks & HOOK_BEFORE != 0 {
                 for j in self.gs.areas.ids(AreaId::Jokers) {
@@ -842,7 +848,7 @@ struct Scoring {
     full_hand: Ids,
     scoring_hand: Ids,
     text: HandType,
-    poker_hands: PokerHands,
+    poker_hands: Option<PokerHands>,
 }
 
 #[cfg(test)]

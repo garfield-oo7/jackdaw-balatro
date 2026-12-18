@@ -174,7 +174,9 @@ pub(crate) const HOOK_REMOVE_CARDS: u16 = 1 << 7;
 pub(crate) const HOOK_DEBUFFED: u16 = 1 << 8;
 pub(crate) const HOOK_AFTER: u16 = 1 << 9;
 pub(crate) const HOOK_DISCARD: u16 = 1 << 10;
-const HOOK_ALL: u16 = (1 << 11) - 1;
+/// Set for jokers that query `ctx.has_hand` (either in their own handler or via `config.type`).
+pub(crate) const HOOK_USES_HANDS: u16 = 1 << 11;
+const HOOK_ALL: u16 = (1 << 12) - 1;
 
 /// Scoring and discard hooks for a joker center key. Any joker not listed only reacts outside
 /// scoring/discards or during `JokerMain` (which always runs).
@@ -182,8 +184,10 @@ fn score_hooks_for(key: &str) -> u16 {
     match key {
         "j_blueprint" | "j_brainstorm" => HOOK_ALL,
         // Kind::Before
-        "j_ride_the_bus" | "j_space" | "j_runner" | "j_square" | "j_trousers" | "j_obelisk"
-        | "j_midas_mask" | "j_vampire" | "j_dna" | "j_todo_list" => HOOK_BEFORE,
+        "j_ride_the_bus" | "j_space" | "j_square" | "j_obelisk" | "j_midas_mask" | "j_vampire"
+        | "j_dna" | "j_todo_list" => HOOK_BEFORE,
+        "j_runner" | "j_trousers" => HOOK_BEFORE | HOOK_USES_HANDS,
+        "j_superposition" | "j_seance" => HOOK_USES_HANDS,
         "j_green_joker" => HOOK_BEFORE | HOOK_DISCARD,
         // Kind::PreDiscard / Kind::Discard
         "j_burnt" | "j_faceless" | "j_mail" | "j_trading" | "j_castle" | "j_hit_the_road"
@@ -219,14 +223,25 @@ fn score_hooks_for(key: &str) -> u16 {
 static DISPATCH: std::sync::LazyLock<Vec<(Dispatch, u16)>> = std::sync::LazyLock::new(|| {
     jackdaw_data::CENTERS
         .iter()
-        .map(|c| match c.key {
-            "j_blueprint" => (Dispatch::Blueprint, HOOK_ALL),
-            "j_brainstorm" => (Dispatch::Brainstorm, HOOK_ALL),
-            key if PASSIVE.contains(&key) => (Dispatch::Passive, 0),
-            key => match lookup(key) {
-                Some(f) => (Dispatch::Calc(f), score_hooks_for(key)),
-                None => (Dispatch::Unported, HOOK_ALL),
-            },
+        .map(|c| {
+            let uses_hands = if c
+                .config("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| HandType::from_name(s).is_some())
+            {
+                HOOK_USES_HANDS
+            } else {
+                0
+            };
+            match c.key {
+                "j_blueprint" => (Dispatch::Blueprint, HOOK_ALL),
+                "j_brainstorm" => (Dispatch::Brainstorm, HOOK_ALL),
+                key if PASSIVE.contains(&key) => (Dispatch::Passive, uses_hands),
+                key => match lookup(key) {
+                    Some(f) => (Dispatch::Calc(f), score_hooks_for(key) | uses_hands),
+                    None => (Dispatch::Unported, HOOK_ALL),
+                },
+            }
         })
         .collect()
 });
@@ -551,19 +566,52 @@ mod tests {
             assert_eq!(c.get().set, CenterSet::Joker, "{key} is not a joker");
             assert_ne!(center_score_hooks(c), 0, "{key} has zero hooks");
         }
-        // Every non-zero hook entry in DISPATCH for ported jokers must be in HOOKED_KEYS.
+        // Every non-zero scoring/discard hook entry in DISPATCH for ported jokers must be in
+        // HOOKED_KEYS (excluding HOOK_USES_HANDS which is derived from `config.type` too).
         for (i, c) in jackdaw_data::CENTERS.iter().enumerate() {
             if c.set == CenterSet::Joker {
                 let id = CenterId(i as u16);
                 let h = center_score_hooks(id);
-                if h != 0 {
+                if (h & !HOOK_USES_HANDS) != 0 {
                     assert!(
                         HOOKED_KEYS.contains(&c.key),
                         "hooked joker {} missing from HOOKED_KEYS",
                         c.key
                     );
                 }
+                if c.config("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| HandType::from_name(s).is_some())
+                {
+                    assert_ne!(
+                        h & HOOK_USES_HANDS,
+                        0,
+                        "hand-typed joker {} missing HOOK_USES_HANDS",
+                        c.key
+                    );
+                }
             }
         }
+        for key in [
+            "j_superposition",
+            "j_seance",
+            "j_runner",
+            "j_trousers",
+            "j_blueprint",
+            "j_brainstorm",
+        ] {
+            let c = jackdaw_data::center_by_key(key).unwrap();
+            assert_ne!(
+                center_score_hooks(c) & HOOK_USES_HANDS,
+                0,
+                "{key} missing HOOK_USES_HANDS"
+            );
+        }
+        // `Ctx` keeps only public fields so struct-update syntax remains valid downstream.
+        let ctx = Ctx {
+            hook: true,
+            ..Ctx::new(Kind::PreDiscard)
+        };
+        assert!(ctx.hook);
     }
 }

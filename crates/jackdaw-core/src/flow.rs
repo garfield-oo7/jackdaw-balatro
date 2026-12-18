@@ -45,7 +45,7 @@ impl Game {
         let cards = self.eval_cards(self.rt.highlighted.iter().filter_map(|&id| areas.card(id)));
         let info = get_poker_hand_info(&cards, self.eval_flags());
         if let Some(text) = info.hand {
-            self.blind_debuff_hand(cards.len(), &info.poker_hands, text, true);
+            self.blind_debuff_hand(cards.len(), info.poker_hands.mask(), text, true);
         }
     }
 
