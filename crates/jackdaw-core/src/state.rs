@@ -142,6 +142,27 @@ impl LuaValue {
             _ => None,
         }
     }
+
+    fn bits_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LuaValue::Bool(a), LuaValue::Bool(b)) => a == b,
+            (LuaValue::Num(a), LuaValue::Num(b)) => a.to_bits() == b.to_bits(),
+            (LuaValue::Str(a), LuaValue::Str(b)) => a == b,
+            (LuaValue::Table(a), LuaValue::Table(b)) => btree_eq_by(a, b, LuaValue::bits_eq),
+            _ => false,
+        }
+    }
+}
+
+fn btree_eq_by<K: Eq, V>(
+    a: &BTreeMap<K, V>,
+    b: &BTreeMap<K, V>,
+    eq: impl Fn(&V, &V) -> bool,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((ka, va), (kb, vb))| ka == kb && eq(va, vb))
 }
 
 /// `G.GAME.starting_params`.
@@ -382,11 +403,33 @@ pub struct Sets {
 }
 
 /// `G.GAME.consumeable_usage` / `consumeable_usage_total`.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub struct ConsumeableUsage {
     pub by_key: BTreeMap<&'static str, f64>,
     /// `tarot`, `planet`, `spectral`, `tarot_planet`, `all` (empty until the first use).
     pub totals: BTreeMap<String, f64>,
+}
+
+impl Clone for ConsumeableUsage {
+    fn clone(&self) -> Self {
+        ConsumeableUsage {
+            by_key: self.by_key.clone(),
+            totals: self.totals.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        if !btree_eq_by(&self.by_key, &source.by_key, |a, b| {
+            a.to_bits() == b.to_bits()
+        }) {
+            self.by_key.clone_from(&source.by_key);
+        }
+        if !btree_eq_by(&self.totals, &source.totals, |a, b| {
+            a.to_bits() == b.to_bits()
+        }) {
+            self.totals.clone_from(&source.totals);
+        }
+    }
 }
 
 pub use crate::area::Areas;
@@ -545,13 +588,29 @@ impl GameState {
     }
 }
 
-clone_fields!(Sets {
-    used_jokers,
-    used_vouchers,
-    banned_keys,
-    pool_flags,
-    bosses_used,
-});
+impl Clone for Sets {
+    fn clone(&self) -> Self {
+        Sets {
+            used_jokers: self.used_jokers,
+            used_vouchers: self.used_vouchers,
+            banned_keys: self.banned_keys.clone(),
+            pool_flags: self.pool_flags.clone(),
+            bosses_used: self.bosses_used,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.used_jokers = source.used_jokers;
+        self.used_vouchers = source.used_vouchers;
+        if self.banned_keys != source.banned_keys {
+            self.banned_keys.clone_from(&source.banned_keys);
+        }
+        if !btree_eq_by(&self.pool_flags, &source.pool_flags, LuaValue::bits_eq) {
+            self.pool_flags.clone_from(&source.pool_flags);
+        }
+        self.bosses_used = source.bosses_used;
+    }
+}
 
 clone_fields!(SimState {
     next_sort_id,
@@ -566,59 +625,174 @@ clone_fields!(SimState {
     tag_history,
 });
 
-clone_fields!(GameState {
-    phase,
-    back,
-    stake,
-    challenge,
-    win_ante,
-    won,
-    dollars,
-    chips,
-    round,
-    skips,
-    hands_played,
-    unused_discards,
-    interest_cap,
-    interest_amount,
-    discount_percent,
-    inflation,
-    rental_rate,
-    bankrupt_at,
-    base_reroll_cost,
-    edition_rate,
-    joker_rate,
-    tarot_rate,
-    planet_rate,
-    spectral_rate,
-    playing_card_rate,
-    probabilities_normal,
-    hand_size,
-    hand_sort,
-    joker_slots,
-    consumable_slots,
-    starting_deck_size,
-    last_tarot_planet,
-    last_hand_played,
-    pack_size,
-    ecto_minus,
-    perishable_rounds,
-    blind_on_deck,
-    shop_joker_max,
-    first_shop_buffoon,
-    orbital_choices,
-    starting_params,
-    modifiers,
-    round_resets,
-    current_round,
-    round_bonus,
-    blind,
-    hands,
-    tags,
-    sets,
-    consumeable_usage,
-    areas,
-    pack,
-    rng,
-    sim,
-});
+impl Clone for GameState {
+    fn clone(&self) -> Self {
+        GameState {
+            phase: self.phase,
+            back: self.back,
+            stake: self.stake,
+            challenge: self.challenge.clone(),
+            win_ante: self.win_ante,
+            won: self.won,
+            dollars: self.dollars,
+            chips: self.chips,
+            round: self.round,
+            skips: self.skips,
+            hands_played: self.hands_played,
+            unused_discards: self.unused_discards,
+            interest_cap: self.interest_cap,
+            interest_amount: self.interest_amount,
+            discount_percent: self.discount_percent,
+            inflation: self.inflation,
+            rental_rate: self.rental_rate,
+            bankrupt_at: self.bankrupt_at,
+            base_reroll_cost: self.base_reroll_cost,
+            edition_rate: self.edition_rate,
+            joker_rate: self.joker_rate,
+            tarot_rate: self.tarot_rate,
+            planet_rate: self.planet_rate,
+            spectral_rate: self.spectral_rate,
+            playing_card_rate: self.playing_card_rate,
+            probabilities_normal: self.probabilities_normal,
+            hand_size: self.hand_size,
+            hand_sort: self.hand_sort,
+            joker_slots: self.joker_slots,
+            consumable_slots: self.consumable_slots,
+            starting_deck_size: self.starting_deck_size,
+            last_tarot_planet: self.last_tarot_planet,
+            last_hand_played: self.last_hand_played,
+            pack_size: self.pack_size,
+            ecto_minus: self.ecto_minus,
+            perishable_rounds: self.perishable_rounds,
+            blind_on_deck: self.blind_on_deck,
+            shop_joker_max: self.shop_joker_max,
+            first_shop_buffoon: self.first_shop_buffoon,
+            orbital_choices: self.orbital_choices.clone(),
+            starting_params: self.starting_params.clone(),
+            modifiers: self.modifiers.clone(),
+            round_resets: self.round_resets.clone(),
+            current_round: self.current_round.clone(),
+            round_bonus: self.round_bonus.clone(),
+            blind: self.blind.clone(),
+            hands: self.hands,
+            tags: self.tags.clone(),
+            sets: self.sets.clone(),
+            consumeable_usage: self.consumeable_usage.clone(),
+            areas: self.areas.clone(),
+            pack: self.pack.clone(),
+            rng: self.rng.clone(),
+            sim: self.sim.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.phase = source.phase;
+        self.back = source.back;
+        self.stake = source.stake;
+        self.challenge.clone_from(&source.challenge);
+        self.win_ante = source.win_ante;
+        self.won = source.won;
+        self.dollars = source.dollars;
+        self.chips = source.chips;
+        self.round = source.round;
+        self.skips = source.skips;
+        self.hands_played = source.hands_played;
+        self.unused_discards = source.unused_discards;
+        self.interest_cap = source.interest_cap;
+        self.interest_amount = source.interest_amount;
+        self.discount_percent = source.discount_percent;
+        self.inflation = source.inflation;
+        self.rental_rate = source.rental_rate;
+        self.bankrupt_at = source.bankrupt_at;
+        self.base_reroll_cost = source.base_reroll_cost;
+        self.edition_rate = source.edition_rate;
+        self.joker_rate = source.joker_rate;
+        self.tarot_rate = source.tarot_rate;
+        self.planet_rate = source.planet_rate;
+        self.spectral_rate = source.spectral_rate;
+        self.playing_card_rate = source.playing_card_rate;
+        self.probabilities_normal = source.probabilities_normal;
+        self.hand_size = source.hand_size;
+        self.hand_sort = source.hand_sort;
+        self.joker_slots = source.joker_slots;
+        self.consumable_slots = source.consumable_slots;
+        self.starting_deck_size = source.starting_deck_size;
+        self.last_tarot_planet = source.last_tarot_planet;
+        self.last_hand_played = source.last_hand_played;
+        self.pack_size = source.pack_size;
+        self.ecto_minus = source.ecto_minus;
+        self.perishable_rounds = source.perishable_rounds;
+        self.blind_on_deck = source.blind_on_deck;
+        self.shop_joker_max = source.shop_joker_max;
+        self.first_shop_buffoon = source.first_shop_buffoon;
+        if self.orbital_choices != source.orbital_choices {
+            self.orbital_choices.clone_from(&source.orbital_choices);
+        }
+        self.starting_params.clone_from(&source.starting_params);
+        if !btree_eq_by(&self.modifiers, &source.modifiers, LuaValue::bits_eq) {
+            self.modifiers.clone_from(&source.modifiers);
+        }
+        self.round_resets.clone_from(&source.round_resets);
+        self.current_round.clone_from(&source.current_round);
+        self.round_bonus.clone_from(&source.round_bonus);
+        self.blind.clone_from(&source.blind);
+        self.hands = source.hands;
+        self.tags.clone_from(&source.tags);
+        self.sets.clone_from(&source.sets);
+        self.consumeable_usage.clone_from(&source.consumeable_usage);
+        self.areas.clone_from(&source.areas);
+        self.pack.clone_from(&source.pack);
+        self.rng.clone_from(&source.rng);
+        self.sim.clone_from(&source.sim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_from_preserves_signed_zero_bits_in_maps() {
+        let spec = crate::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "TEST".into(),
+            challenge: None,
+        };
+        let mut dst = crate::game::Game::new_run(&spec).unwrap().gs;
+        dst.consumeable_usage.by_key.insert("c_fool", 0.0);
+        dst.consumeable_usage.totals.insert("all".into(), 0.0);
+        dst.sets.pool_flags.insert("f".into(), LuaValue::Num(0.0));
+        dst.modifiers.insert(
+            "m".into(),
+            LuaValue::Table(BTreeMap::from([("nested".into(), LuaValue::Num(0.0))])),
+        );
+
+        let mut src = dst.clone();
+        src.consumeable_usage.by_key.insert("c_fool", -0.0);
+        src.consumeable_usage.totals.insert("all".into(), -0.0);
+        src.sets.pool_flags.insert("f".into(), LuaValue::Num(-0.0));
+        src.modifiers.insert(
+            "m".into(),
+            LuaValue::Table(BTreeMap::from([("nested".into(), LuaValue::Num(-0.0))])),
+        );
+
+        dst.clone_from(&src);
+        assert_eq!(
+            dst.consumeable_usage.by_key["c_fool"].to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            dst.consumeable_usage.totals["all"].to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            dst.sets.pool_flags["f"].as_num().unwrap().to_bits(),
+            (-0.0f64).to_bits()
+        );
+        let LuaValue::Table(ref t) = dst.modifiers["m"] else {
+            panic!("expected nested table");
+        };
+        assert_eq!(t["nested"].as_num().unwrap().to_bits(), (-0.0f64).to_bits());
+    }
+}

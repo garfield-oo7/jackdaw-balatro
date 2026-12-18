@@ -757,6 +757,67 @@ impl Areas {
         self.lists[id as usize].swap(i, j);
     }
 
+    /// Move cards between `Hand` and `Deck` in place so `Hand` holds `sort_ids` in that order,
+    /// and `Deck` holds the remaining deck cards (in order) followed by the remaining hand cards
+    /// (in order). Deck cards entering the hand turn face up (`wheel_flipped = false`); hand cards
+    /// entering the deck turn face down (`view_epoch += 1`). Transactional on error.
+    pub(crate) fn set_hand_from_deck(&mut self, sort_ids: &[u32]) -> Result<(), String> {
+        const MARKED: u8 = u8::MAX - 1;
+        let hand_id = AreaId::Hand as u8;
+        let deck_id = AreaId::Deck as u8;
+        debug_assert_ne!(MARKED, FREE);
+
+        // Validate every sort id before mutating anything.
+        for (i, &id) in sort_ids.iter().enumerate() {
+            if sort_ids[..i].contains(&id) {
+                return Err(format!("card {id} is given twice"));
+            }
+            let Some(slot) = self.slot_of(id) else {
+                return Err(format!("card {id} is not in the hand or the deck"));
+            };
+            let home = self.home[slot];
+            if home != hand_id && home != deck_id {
+                return Err(format!("card {id} is not in the hand or the deck"));
+            }
+        }
+
+        let mut old_hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
+        let mut old_deck = std::mem::take(&mut self.lists[AreaId::Deck as usize]);
+
+        for &id in sort_ids {
+            let slot = self.slot_of(id).expect("validated slot");
+            if self.home[slot] == deck_id {
+                let c = &mut self.cards[slot];
+                c.facing = Facing::Front;
+                c.wheel_flipped = false;
+            }
+            self.home[slot] = MARKED;
+        }
+
+        old_deck.retain(|&s| self.home[s as usize] != MARKED);
+        for &s in &old_hand {
+            if self.home[s as usize] != MARKED {
+                let c = &mut self.cards[s as usize];
+                c.facing = Facing::Back;
+                // Into the deck: the player's view loses track of it, as with any card there.
+                c.view_epoch = c.view_epoch.wrapping_add(1);
+                self.home[s as usize] = deck_id;
+                old_deck.push(s);
+            }
+        }
+
+        old_hand.clear();
+        for &id in sort_ids {
+            let slot = self.slot_of(id).expect("validated slot");
+            self.home[slot] = hand_id;
+            old_hand.push(slot as u32);
+        }
+
+        self.lists[AreaId::Hand as usize] = old_hand;
+        self.lists[AreaId::Deck as usize] = old_deck;
+        Ok(())
+    }
+
     /// Keep the cards of area `id` for which `keep` holds, in order; take the others out.
     pub fn retain(&mut self, id: AreaId, mut keep: impl FnMut(&Card) -> bool) {
         let mut list = std::mem::take(&mut self.lists[id as usize]);
