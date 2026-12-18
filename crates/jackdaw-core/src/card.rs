@@ -220,8 +220,7 @@ impl Base {
 
     /// The `P_CARDS` key for a suit and rank (`"H_A"`).
     pub fn front_for(suit: Suit, value: Rank) -> CardId {
-        let key = format!("{}_{}", suit.letter(), value.letter());
-        jackdaw_data::card_by_key(&key).expect("every suit and rank has a front")
+        FRONT_BY_SUIT_RANK[suit as usize][usize::from(value.id() - 2)]
     }
 }
 
@@ -738,6 +737,16 @@ static FRONTS: std::sync::LazyLock<Vec<(Suit, Rank)>> = std::sync::LazyLock::new
         })
         .collect()
 });
+
+/// Reverse lookup of [`FRONTS`]: `[suit][rank.id() - 2] -> CardId`.
+static FRONT_BY_SUIT_RANK: std::sync::LazyLock<[[CardId; 13]; 4]> =
+    std::sync::LazyLock::new(|| {
+        let mut table = [[CardId(0); 13]; 4];
+        for (i, &(suit, rank)) in FRONTS.iter().enumerate() {
+            table[suit as usize][usize::from(rank.id() - 2)] = CardId(i as u8);
+        }
+        table
+    });
 
 /// The game values `Card:set_cost` reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
