@@ -6,6 +6,12 @@ a patch release only fixes them.
 
 ## Unreleased
 
+### Changed
+
+- `Game::snapshot()`, `Game::from_snapshot()`, and `canon::digest()` run faster with far fewer
+  allocations (about 3.3x faster export, 3.8x faster import, and 1.1x faster isolated digest
+  with a single 64-byte heap allocation). Snapshots, errors, and state hashes are unchanged.
+
 ## [1.3.0] - 2026-12-04
 
 The engine plays the same runs as 1.2.0, with the same observations, masks, action tables

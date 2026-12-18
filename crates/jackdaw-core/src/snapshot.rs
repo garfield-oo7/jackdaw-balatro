@@ -10,7 +10,42 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use jackdaw_data::{
     BlindId, CenterId, CenterSet, TagId, blind_by_key, card_by_key, center_by_key, tag_by_key,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
+
+/// Build a `Value::Object` by moving already-constructed `Value`s directly into a `Map`.
+/// Unlike `serde_json::json!({ ... })`, this never re-serializes and deep-clones nested `Value`
+/// subtrees.
+macro_rules! obj {
+    ($($k:expr => $v:expr),* $(,)?) => {{
+        let mut m = Map::new();
+        $(m.insert(String::from($k), Value::from($v));)*
+        Value::Object(m)
+    }};
+}
+
+/// Build a `Value::Object` from strictly key-sorted pairs: objects with `<= 11` keys fit in a
+/// single `BTreeMap` leaf node (`B = 6`, `CAPACITY = 11`) with zero splits and zero temporary
+/// `Vec` allocation via direct insertion; larger objects use `Map::from_iter`'s dense bulk
+/// builder for fewer leaf allocations and faster drop.
+macro_rules! obj_sorted {
+    ($($k:expr => $v:expr),* $(,)?) => {{
+        let arr = [$((String::from($k), Value::from($v))),*];
+        debug_assert!(arr.windows(2).all(|w| w[0].0 < w[1].0));
+        if arr.len() <= 11 {
+            let mut m = Map::new();
+            for (k, v) in arr {
+                m.insert(k, v);
+            }
+            Value::Object(m)
+        } else {
+            Value::Object(Map::from_iter(arr))
+        }
+    }};
+}
+
+fn opt_val<T: Into<Value>>(x: Option<T>) -> Value {
+    x.map_or(Value::Null, Into::into)
+}
 
 use crate::area::AreaId;
 use crate::card::{
@@ -50,15 +85,20 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 
 /// A number as JSON: finite values as numbers (integral ones as integers), the rest as
 /// `{"$f": ...}`.
+#[inline]
 pub fn num(x: f64) -> Value {
-    if x.is_nan() {
-        json!({"$f": "nan"})
-    } else if x.is_infinite() {
-        json!({"$f": if x > 0.0 { "inf" } else { "-inf" }})
-    } else if x == x.trunc() && x.abs() < 9_007_199_254_740_992.0 {
-        json!(x as i64)
+    if x == 0.0 {
+        Value::from(0i64)
+    } else if x.is_finite() {
+        if x == x.trunc() && x.abs() < 9_007_199_254_740_992.0 {
+            Value::from(x as i64)
+        } else {
+            Value::from(x)
+        }
+    } else if x.is_nan() {
+        obj!("$f" => "nan")
     } else {
-        json!(x)
+        obj!("$f" => if x > 0.0 { "inf" } else { "-inf" })
     }
 }
 
@@ -67,6 +107,10 @@ pub(crate) fn opt_num(x: Option<f64>) -> Value {
 }
 
 pub(crate) fn as_num(v: &Value, path: &str) -> Result<f64> {
+    as_num_at(v, Path::Str(path))
+}
+
+fn as_num_at(v: &Value, path: Path<'_>) -> Result<f64> {
     if let Some(x) = v.as_f64() {
         return Ok(x);
     }
@@ -85,86 +129,141 @@ pub(crate) fn as_num(v: &Value, path: &str) -> Result<f64> {
 // Reading helpers
 // ---------------------------------------------------------------------------
 
-/// A JSON object whose keys must all be consumed.
-struct Obj<'a> {
-    map: &'a Map<String, Value>,
-    path: String,
-    seen: BTreeSet<&'a str>,
+/// Lazy JSON path for snapshot import error messages: zero heap allocations on the happy path.
+#[derive(Clone, Copy)]
+enum Path<'a> {
+    Str(&'a str),
+    Field(&'a Path<'a>, &'a str),
+    Index(&'a Path<'a>, usize),
 }
 
-impl<'a> Obj<'a> {
-    fn new(v: &'a Value, path: &str) -> Result<Obj<'a>> {
+impl std::fmt::Display for Path<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Path::Str(s) => f.write_str(s),
+            Path::Field(parent, key) => write!(f, "{parent}.{key}"),
+            Path::Index(parent, i) => write!(f, "{parent}[{i}]"),
+        }
+    }
+}
+
+const OBJ_SEEN_INLINE: usize = 48;
+
+/// A JSON object whose keys must all be consumed.
+struct Obj<'a, 'p> {
+    map: &'a Map<String, Value>,
+    path: Path<'p>,
+    seen_inline: [&'a str; OBJ_SEEN_INLINE],
+    seen_len: usize,
+    seen_spill: Option<BTreeSet<&'a str>>,
+    /// Distinct keys seen that exist in `map` (including keys mapped to `null`).
+    seen_present: usize,
+}
+
+impl<'a, 'p> Obj<'a, 'p> {
+    fn new(v: &'a Value, path: &'p str) -> Result<Obj<'a, 'p>> {
+        Self::at(v, Path::Str(path))
+    }
+
+    fn at(v: &'a Value, path: Path<'p>) -> Result<Obj<'a, 'p>> {
         match v.as_object() {
             Some(map) => Ok(Obj {
                 map,
-                path: path.to_owned(),
-                seen: BTreeSet::new(),
+                path,
+                seen_inline: [""; OBJ_SEEN_INLINE],
+                seen_len: 0,
+                seen_spill: None,
+                seen_present: 0,
             }),
             None => err(format!("{path}: expected an object, got {v}")),
         }
     }
 
+    fn has_seen(&self, key: &str) -> bool {
+        self.seen_inline[..self.seen_len].contains(&key)
+            || self.seen_spill.as_ref().is_some_and(|s| s.contains(key))
+    }
+
+    fn mark_seen(&mut self, key: &'a str, present: bool) {
+        if self.has_seen(key) {
+            return;
+        }
+        if self.seen_len < OBJ_SEEN_INLINE {
+            self.seen_inline[self.seen_len] = key;
+            self.seen_len += 1;
+        } else {
+            self.seen_spill
+                .get_or_insert_with(BTreeSet::new)
+                .insert(key);
+        }
+        if present {
+            self.seen_present += 1;
+        }
+    }
+
     fn field(&mut self, key: &'a str) -> Result<&'a Value> {
-        self.seen.insert(key);
-        self.map
-            .get(key)
-            .ok_or_else(|| SnapshotError(format!("{}: missing key {key:?}", self.path)))
+        let entry = self.map.get(key);
+        self.mark_seen(key, entry.is_some());
+        entry.ok_or_else(|| SnapshotError(format!("{}: missing key {key:?}", self.path)))
     }
 
     fn opt(&mut self, key: &'a str) -> Option<&'a Value> {
-        self.seen.insert(key);
-        self.map.get(key).filter(|v| !v.is_null())
-    }
-
-    fn sub(&self, key: &str) -> String {
-        format!("{}.{key}", self.path)
+        let entry = self.map.get(key);
+        self.mark_seen(key, entry.is_some());
+        entry.filter(|v| !v.is_null())
     }
 
     fn num(&mut self, key: &'a str) -> Result<f64> {
-        let p = self.sub(key);
-        as_num(self.field(key)?, &p)
+        let path = self.path;
+        let v = self.field(key)?;
+        as_num_at(v, Path::Field(&path, key))
     }
 
     fn opt_num(&mut self, key: &'a str) -> Result<Option<f64>> {
-        let p = self.sub(key);
-        self.opt(key).map(|v| as_num(v, &p)).transpose()
+        let path = self.path;
+        match self.opt(key) {
+            None => Ok(None),
+            Some(v) => as_num_at(v, Path::Field(&path, key)).map(Some),
+        }
     }
 
     fn bool(&mut self, key: &'a str) -> Result<bool> {
-        let p = self.sub(key);
-        self.field(key)?
-            .as_bool()
-            .ok_or_else(|| SnapshotError(format!("{p}: expected a boolean")))
+        let path = self.path;
+        self.field(key)?.as_bool().ok_or_else(|| {
+            SnapshotError(format!("{}: expected a boolean", Path::Field(&path, key)))
+        })
     }
 
     fn str(&mut self, key: &'a str) -> Result<&'a str> {
-        let p = self.sub(key);
+        let path = self.path;
         self.field(key)?
             .as_str()
-            .ok_or_else(|| SnapshotError(format!("{p}: expected a string")))
+            .ok_or_else(|| SnapshotError(format!("{}: expected a string", Path::Field(&path, key))))
     }
 
     fn opt_str(&mut self, key: &'a str) -> Result<Option<&'a str>> {
-        let p = self.sub(key);
+        let path = self.path;
         match self.opt(key) {
             None => Ok(None),
-            Some(v) => v
-                .as_str()
-                .map(Some)
-                .ok_or_else(|| SnapshotError(format!("{p}: expected a string"))),
+            Some(v) => v.as_str().map(Some).ok_or_else(|| {
+                SnapshotError(format!("{}: expected a string", Path::Field(&path, key)))
+            }),
         }
     }
 
     fn arr(&mut self, key: &'a str) -> Result<&'a Vec<Value>> {
-        let p = self.sub(key);
+        let path = self.path;
         self.field(key)?
             .as_array()
-            .ok_or_else(|| SnapshotError(format!("{p}: expected an array")))
+            .ok_or_else(|| SnapshotError(format!("{}: expected an array", Path::Field(&path, key))))
     }
 
     fn done(self) -> Result<()> {
+        if self.seen_present == self.map.len() {
+            return Ok(());
+        }
         for k in self.map.keys() {
-            if !self.seen.contains(k.as_str()) {
+            if !self.has_seen(k.as_str()) {
                 return err(format!("{}: unknown key {k:?}", self.path));
             }
         }
@@ -172,31 +271,31 @@ impl<'a> Obj<'a> {
     }
 }
 
-fn center(key: &str, path: &str) -> Result<CenterId> {
+fn center(key: &str, path: impl std::fmt::Display) -> Result<CenterId> {
     center_by_key(key).ok_or_else(|| SnapshotError(format!("{path}: unknown center {key:?}")))
 }
 
-fn blind(key: &str, path: &str) -> Result<BlindId> {
+fn blind(key: &str, path: impl std::fmt::Display) -> Result<BlindId> {
     blind_by_key(key).ok_or_else(|| SnapshotError(format!("{path}: unknown blind {key:?}")))
 }
 
-fn tag(key: &str, path: &str) -> Result<TagId> {
+fn tag(key: &str, path: impl std::fmt::Display) -> Result<TagId> {
     tag_by_key(key).ok_or_else(|| SnapshotError(format!("{path}: unknown tag {key:?}")))
 }
 
-fn hand_type(name: &str, path: &str) -> Result<HandType> {
+fn hand_type(name: &str, path: impl std::fmt::Display) -> Result<HandType> {
     HandType::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown hand {name:?}")))
 }
 
-fn suit(name: &str, path: &str) -> Result<Suit> {
+fn suit(name: &str, path: impl std::fmt::Display) -> Result<Suit> {
     Suit::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown suit {name:?}")))
 }
 
-fn rank(name: &str, path: &str) -> Result<Rank> {
+fn rank(name: &str, path: impl std::fmt::Display) -> Result<Rank> {
     Rank::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown rank {name:?}")))
 }
 
-fn phase(name: &str, path: &str) -> Result<Phase> {
+fn phase(name: &str, path: impl std::fmt::Display) -> Result<Phase> {
     Phase::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown phase {name:?}")))
 }
 
@@ -217,9 +316,9 @@ fn lua_value(v: &Value, path: &str) -> Result<LuaValue> {
 
 fn lua_value_json(v: &LuaValue) -> Value {
     match v {
-        LuaValue::Bool(b) => json!(b),
+        LuaValue::Bool(b) => Value::Bool(*b),
         LuaValue::Num(x) => num(*x),
-        LuaValue::Str(s) => json!(s),
+        LuaValue::Str(s) => Value::String(s.clone()),
         LuaValue::Table(t) => Value::Object(
             t.iter()
                 .map(|(k, v)| (k.clone(), lua_value_json(v)))
@@ -236,14 +335,14 @@ fn extra_json(extra: &Extra) -> Value {
     match extra {
         Extra::Nil => Value::Null,
         Extra::Num(x) => num(*x),
-        Extra::Str(s) => json!(s),
+        Extra::Str(s) => Value::from(*s),
         Extra::Table(t) => Value::Object(
             t.entries()
                 .map(|(k, v)| {
                     let v = match v {
                         ExtraVal::Num(x) => num(*x),
-                        ExtraVal::Str(s) => json!(s),
-                        ExtraVal::Bool(b) => json!(b),
+                        ExtraVal::Str(s) => Value::from(**s),
+                        ExtraVal::Bool(b) => Value::Bool(*b),
                     };
                     (k.to_owned(), v)
                 })
@@ -263,20 +362,19 @@ fn static_str(own: Option<&ExtraVal>, s: &str) -> &'static &'static str {
 
 /// `ability.extra` from a snapshot, checked against the center's config shape (the game never
 /// adds keys to it, so the keys come from the center).
-fn extra_from(v: Option<&Value>, center: CenterId, path: &str) -> Result<Extra> {
-    let base = Extra::from_config(center.get().config("extra"));
+fn extra_from(v: Option<&Value>, center: CenterId, path: Path<'_>) -> Result<Extra> {
     let Some(v) = v else {
         return Ok(Extra::Nil);
     };
     match v {
-        Value::String(s) => match base {
+        Value::String(s) => match Extra::from_config(center.get().config("extra")) {
             Extra::Str(st) if st == s.as_str() => Ok(Extra::Str(st)),
             _ => err(format!(
                 "{path}: string extra {s:?} differs from the center's"
             )),
         },
         Value::Object(map) if !map.contains_key("$f") => {
-            let Extra::Table(mut table) = base else {
+            let Extra::Table(mut table) = Extra::from_config(center.get().config("extra")) else {
                 return err(format!("{path}: table extra on a center without one"));
             };
             let mut keys: Vec<&str> = table.entries().map(|(k, _)| k).collect();
@@ -289,81 +387,98 @@ fn extra_from(v: Option<&Value>, center: CenterId, path: &str) -> Result<Extra> 
                 ));
             }
             for (k, val) in map {
-                let p = format!("{path}.{k}");
+                let p = Path::Field(&path, k);
                 let ev = match val {
                     Value::String(s) => ExtraVal::Str(static_str(table.get(k), s)),
                     Value::Bool(b) => ExtraVal::Bool(*b),
-                    other => ExtraVal::Num(as_num(other, &p)?),
+                    other => ExtraVal::Num(as_num_at(other, p)?),
                 };
                 table.set(k, ev);
             }
             Ok(Extra::Table(table))
         }
-        other => Ok(Extra::Num(as_num(other, path)?)),
+        other => Ok(Extra::Num(as_num_at(other, path)?)),
     }
 }
 
 pub(crate) fn ability_json(c: &Card) -> Value {
     let a = &c.ability;
-    let mut m = Map::new();
-    for (k, v) in [
-        ("mult", a.mult),
-        ("h_mult", a.h_mult),
-        ("h_x_mult", a.h_x_mult),
-        ("h_dollars", a.h_dollars),
-        ("p_dollars", a.p_dollars),
-        ("t_mult", a.t_mult),
-        ("t_chips", a.t_chips),
-        ("x_mult", a.x_mult),
-        ("h_size", a.h_size),
-        ("d_size", a.d_size),
-        ("extra_value", a.extra_value),
-        ("perma_bonus", a.perma_bonus),
-        ("bonus", a.bonus),
-        ("hands_played_at_create", a.hands_played_at_create),
-    ] {
-        m.insert(k.to_owned(), num(v));
-    }
-    m.insert("extra".to_owned(), extra_json(&a.extra));
-    m.insert(
-        "forced_selection".to_owned(),
-        if a.forced_selection {
-            json!(true)
-        } else {
-            Value::Null
-        },
-    );
-    for (k, v) in [
-        ("invis_rounds", a.invis_rounds),
-        ("caino_xmult", a.caino_xmult),
-        ("yorick_discards", a.yorick_discards),
-        ("burnt_hand", a.burnt_hand),
-        ("loyalty_remaining", a.loyalty_remaining),
-    ] {
-        if let Some(x) = v.get() {
-            m.insert(k.to_owned(), num(x));
+    let base_entries = [
+        ("bonus".to_owned(), num(a.bonus)),
+        ("d_size".to_owned(), num(a.d_size)),
+        ("extra".to_owned(), extra_json(&a.extra)),
+        ("extra_value".to_owned(), num(a.extra_value)),
+        (
+            "forced_selection".to_owned(),
+            if a.forced_selection {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        ),
+        ("h_dollars".to_owned(), num(a.h_dollars)),
+        ("h_mult".to_owned(), num(a.h_mult)),
+        ("h_size".to_owned(), num(a.h_size)),
+        ("h_x_mult".to_owned(), num(a.h_x_mult)),
+        (
+            "hands_played_at_create".to_owned(),
+            num(a.hands_played_at_create),
+        ),
+        ("mult".to_owned(), num(a.mult)),
+        ("p_dollars".to_owned(), num(a.p_dollars)),
+        ("perma_bonus".to_owned(), num(a.perma_bonus)),
+        ("t_chips".to_owned(), num(a.t_chips)),
+        ("t_mult".to_owned(), num(a.t_mult)),
+        ("x_mult".to_owned(), num(a.x_mult)),
+    ];
+    let mut m = Map::from_iter(base_entries);
+    if a.invis_rounds.is_some()
+        || a.caino_xmult.is_some()
+        || a.yorick_discards.is_some()
+        || a.burnt_hand.is_some()
+        || a.loyalty_remaining.is_some()
+        || a.to_do_poker_hand.is_some()
+        || a.couponed
+        || a.played_this_ante
+        || a.perma_debuff
+        || a.queue_negative_removal
+    {
+        for (k, v) in [
+            ("invis_rounds", a.invis_rounds),
+            ("caino_xmult", a.caino_xmult),
+            ("yorick_discards", a.yorick_discards),
+            ("burnt_hand", a.burnt_hand),
+            ("loyalty_remaining", a.loyalty_remaining),
+        ] {
+            if let Some(x) = v.get() {
+                m.insert(k.to_owned(), num(x));
+            }
         }
-    }
-    if let Some(h) = a.to_do_poker_hand {
-        m.insert("to_do_poker_hand".to_owned(), json!(h.name()));
-    }
-    if a.couponed {
-        m.insert("couponed".to_owned(), json!(true));
-    }
-    if a.played_this_ante {
-        m.insert("played_this_ante".to_owned(), json!(true));
-    }
-    if a.perma_debuff {
-        m.insert("perma_debuff".to_owned(), json!(true));
-    }
-    if a.queue_negative_removal {
-        m.insert("queue_negative_removal".to_owned(), json!(true));
+        if let Some(h) = a.to_do_poker_hand {
+            m.insert("to_do_poker_hand".to_owned(), Value::from(h.name()));
+        }
+        if a.couponed {
+            m.insert("couponed".to_owned(), Value::Bool(true));
+        }
+        if a.played_this_ante {
+            m.insert("played_this_ante".to_owned(), Value::Bool(true));
+        }
+        if a.perma_debuff {
+            m.insert("perma_debuff".to_owned(), Value::Bool(true));
+        }
+        if a.queue_negative_removal {
+            m.insert("queue_negative_removal".to_owned(), Value::Bool(true));
+        }
     }
     Value::Object(m)
 }
 
 pub(crate) fn ability_from(v: &Value, center: CenterId, path: &str) -> Result<Ability> {
-    let mut o = Obj::new(v, path)?;
+    ability_from_at(v, center, Path::Str(path))
+}
+
+fn ability_from_at(v: &Value, center: CenterId, path: Path<'_>) -> Result<Ability> {
+    let mut o = Obj::at(v, path)?;
     let mut a = Ability {
         mult: o.num("mult")?,
         h_mult: o.num("h_mult")?,
@@ -381,8 +496,7 @@ pub(crate) fn ability_from(v: &Value, center: CenterId, path: &str) -> Result<Ab
         hands_played_at_create: o.num("hands_played_at_create")?,
         ..Ability::default()
     };
-    let p = o.sub("extra");
-    a.extra = extra_from(o.opt("extra"), center, &p)?;
+    a.extra = extra_from(o.opt("extra"), center, Path::Field(&path, "extra"))?;
     a.forced_selection = match o.opt("forced_selection") {
         None => false,
         Some(Value::Bool(true)) => true,
@@ -393,10 +507,9 @@ pub(crate) fn ability_from(v: &Value, center: CenterId, path: &str) -> Result<Ab
     a.yorick_discards = o.opt_num("yorick_discards")?.into();
     a.burnt_hand = o.opt_num("burnt_hand")?.into();
     a.loyalty_remaining = o.opt_num("loyalty_remaining")?.into();
-    let p = o.sub("to_do_poker_hand");
     a.to_do_poker_hand = o
         .opt_str("to_do_poker_hand")?
-        .map(|h| hand_type(h, &p))
+        .map(|h| hand_type(h, Path::Field(&path, "to_do_poker_hand")))
         .transpose()?;
     a.couponed = o.opt("couponed").and_then(Value::as_bool).unwrap_or(false);
     a.played_this_ante = o
@@ -420,8 +533,8 @@ fn edition_json(e: &Option<Edition>) -> Value {
         return Value::Null;
     };
     let mut m = Map::new();
-    m.insert(e.kind.name().to_owned(), json!(true));
-    m.insert("type".to_owned(), json!(e.kind.name()));
+    m.insert(e.kind.name().to_owned(), Value::Bool(true));
+    m.insert("type".to_owned(), Value::from(e.kind.name()));
     if let Some(x) = e.chips.get() {
         m.insert("chips".to_owned(), num(x));
     }
@@ -434,9 +547,9 @@ fn edition_json(e: &Option<Edition>) -> Value {
     Value::Object(m)
 }
 
-fn edition_from(v: Option<&Value>, path: &str) -> Result<Option<Edition>> {
+fn edition_from(v: Option<&Value>, path: Path<'_>) -> Result<Option<Edition>> {
     let Some(v) = v else { return Ok(None) };
-    let mut o = Obj::new(v, path)?;
+    let mut o = Obj::at(v, path)?;
     let kind_name = o.str("type")?;
     let kind = EditionKind::from_name(kind_name)
         .ok_or_else(|| SnapshotError(format!("{path}: unknown edition {kind_name:?}")))?;
@@ -455,63 +568,80 @@ fn edition_from(v: Option<&Value>, path: &str) -> Result<Option<Edition>> {
 
 /// A card as a snapshot object.
 pub fn card_json(c: &Card) -> Value {
+    card_json_with(c, false)
+}
+
+fn card_json_with(c: &Card, force_front: bool) -> Value {
     let base = c.base.as_ref().map_or(Value::Null, |b| {
-        json!({
-            "suit": b.suit.name(),
-            "value": b.value.name(),
-            "id": b.id(),
-            "nominal": num(b.nominal()),
-            "suit_nominal": num(b.suit_nominal()),
-            "suit_nominal_original": num(b.suit_nominal_original),
-            "face_nominal": num(b.face_nominal()),
-            "original_value": b.original_value.map(Rank::name),
-            "times_played": num(b.times_played),
-        })
+        obj_sorted!(
+            "face_nominal" => num(b.face_nominal()),
+            "id" => b.id(),
+            "nominal" => num(b.nominal()),
+            "original_value" => opt_val(b.original_value.map(Rank::name)),
+            "suit" => b.suit.name(),
+            "suit_nominal" => num(b.suit_nominal()),
+            "suit_nominal_original" => num(b.suit_nominal_original),
+            "times_played" => num(b.times_played),
+            "value" => b.value.name(),
+        )
     });
-    json!({
-        "sort_id": c.sort_id,
-        "center": c.center.key(),
-        "front": c.base.as_ref().map(|b| b.front.get().key),
-        "base": base,
-        "ability": ability_json(c),
-        "edition": edition_json(&c.edition),
-        "seal": c.seal.map(Seal::name),
-        "debuff": c.debuff,
-        "added_to_deck": c.added_to_deck,
-        "facing": match c.facing { Facing::Front => "front", Facing::Back => "back" },
-        "costs": {
-            "base_cost": num(c.base_cost),
-            "extra_cost": num(c.extra_cost),
-            "cost": num(c.cost),
-            "sell_cost": num(c.sell_cost),
-        },
-        "stickers": {
-            "eternal": c.ability.eternal,
-            "perishable": c.ability.perishable,
-            "perish_tally": if c.ability.perishable { opt_num(c.ability.perish_tally.get()) } else { Value::Null },
-            "rental": c.ability.rental,
-            "pinned": c.pinned,
-        },
-    })
+    let facing = if force_front {
+        "front"
+    } else {
+        match c.facing {
+            Facing::Front => "front",
+            Facing::Back => "back",
+        }
+    };
+    let costs = obj_sorted!(
+        "base_cost" => num(c.base_cost),
+        "cost" => num(c.cost),
+        "extra_cost" => num(c.extra_cost),
+        "sell_cost" => num(c.sell_cost),
+    );
+    let stickers = obj_sorted!(
+        "eternal" => c.ability.eternal,
+        "perish_tally" => if c.ability.perishable { opt_num(c.ability.perish_tally.get()) } else { Value::Null },
+        "perishable" => c.ability.perishable,
+        "pinned" => c.pinned,
+        "rental" => c.ability.rental,
+    );
+    obj_sorted!(
+        "ability" => ability_json(c),
+        "added_to_deck" => c.added_to_deck,
+        "base" => base,
+        "center" => c.center.key(),
+        "costs" => costs,
+        "debuff" => c.debuff,
+        "edition" => edition_json(&c.edition),
+        "facing" => facing,
+        "front" => opt_val(c.base.as_ref().map(|b| b.front.get().key)),
+        "seal" => opt_val(c.seal.map(Seal::name)),
+        "sort_id" => c.sort_id,
+        "stickers" => stickers,
+    )
 }
 
 /// A card from a snapshot object.
 pub fn card_from(v: &Value, path: &str) -> Result<Card> {
-    let mut o = Obj::new(v, path)?;
+    card_from_at(v, Path::Str(path))
+}
+
+fn card_from_at(v: &Value, path: Path<'_>) -> Result<Card> {
+    let mut o = Obj::at(v, path)?;
     let sort_id = o.num("sort_id")? as u32;
-    let p = o.sub("center");
-    let center = center(o.str("center")?, &p)?;
+    let center = center(o.str("center")?, Path::Field(&path, "center"))?;
     let front = o.opt_str("front")?;
     let base = match o.opt("base") {
         None => None,
         Some(bv) => {
-            let bp = o.sub("base");
-            let mut b = Obj::new(bv, &bp)?;
-            let s = suit(b.str("suit")?, &bp)?;
-            let value = rank(b.str("value")?, &bp)?;
+            let bp = Path::Field(&path, "base");
+            let mut b = Obj::at(bv, bp)?;
+            let s = suit(b.str("suit")?, bp)?;
+            let value = rank(b.str("value")?, bp)?;
             let original_value = b
                 .opt_str("original_value")?
-                .map(|r| rank(r, &bp))
+                .map(|r| rank(r, bp))
                 .transpose()?;
             let front_key =
                 front.ok_or_else(|| SnapshotError(format!("{path}: base without front")))?;
@@ -552,15 +682,17 @@ pub fn card_from(v: &Value, path: &str) -> Result<Card> {
             Some(base)
         }
     };
-    let ap = o.sub("ability");
-    let mut ability = ability_from(o.field("ability")?, center, &ap)?;
-    let ep = o.sub("edition");
-    let edition = edition_from(o.opt("edition"), &ep)?;
-    let sp = o.sub("seal");
+    let mut ability = ability_from_at(o.field("ability")?, center, Path::Field(&path, "ability"))?;
+    let edition = edition_from(o.opt("edition"), Path::Field(&path, "edition"))?;
     let seal = o
         .opt_str("seal")?
         .map(|s| {
-            Seal::from_name(s).ok_or_else(|| SnapshotError(format!("{sp}: unknown seal {s:?}")))
+            Seal::from_name(s).ok_or_else(|| {
+                SnapshotError(format!(
+                    "{}: unknown seal {s:?}",
+                    Path::Field(&path, "seal")
+                ))
+            })
         })
         .transpose()?;
     let debuff = o.bool("debuff")?;
@@ -570,8 +702,7 @@ pub fn card_from(v: &Value, path: &str) -> Result<Card> {
         "back" => Facing::Back,
         other => return err(format!("{path}.facing: {other:?}")),
     };
-    let cp = o.sub("costs");
-    let mut costs = Obj::new(o.field("costs")?, &cp)?;
+    let mut costs = Obj::at(o.field("costs")?, Path::Field(&path, "costs"))?;
     let (base_cost, extra_cost, cost, sell_cost) = (
         costs.num("base_cost")?,
         costs.num("extra_cost")?,
@@ -579,8 +710,7 @@ pub fn card_from(v: &Value, path: &str) -> Result<Card> {
         costs.num("sell_cost")?,
     );
     costs.done()?;
-    let stp = o.sub("stickers");
-    let mut st = Obj::new(o.field("stickers")?, &stp)?;
+    let mut st = Obj::at(o.field("stickers")?, Path::Field(&path, "stickers"))?;
     ability.eternal = st.bool("eternal")?;
     ability.perishable = st.bool("perishable")?;
     ability.perish_tally = st.opt_num("perish_tally")?.into();
@@ -618,10 +748,10 @@ fn cards_json<'a>(cards: impl IntoIterator<Item = &'a Card>) -> Value {
     Value::Array(cards.into_iter().map(card_json).collect())
 }
 
-fn cards_from(v: &[Value], path: &str) -> Result<Vec<Card>> {
+fn cards_from(v: &[Value], path: Path<'_>) -> Result<Vec<Card>> {
     v.iter()
         .enumerate()
-        .map(|(i, c)| card_from(c, &format!("{path}[{i}]")))
+        .map(|(i, c)| card_from_at(c, Path::Index(&path, i)))
         .collect()
 }
 
@@ -651,20 +781,20 @@ fn blind_json(gs: &GameState) -> Value {
     gs.blind.as_ref().map_or(Value::Null, |b| {
         let mut eye: Vec<&str> = b.eye_hands.iter().map(|h| h.name()).collect();
         eye.sort_unstable();
-        json!({
-            "key": b.key.map_or("", BlindId::key),
-            "chips": num(b.chips),
-            "mult": num(b.mult),
-            "dollars": num(b.dollars),
-            "boss": b.boss,
-            "disabled": b.disabled,
-            "triggered": b.triggered,
-            "prepped": b.prepped,
-            "eye_hands": eye,
-            "mouth_hand": b.mouth_hand.map(HandType::name),
-            "discards_sub": opt_num(b.discards_sub),
-            "hands_sub": opt_num(b.hands_sub),
-        })
+        obj!(
+            "key" => b.key.map_or("", BlindId::key),
+            "chips" => num(b.chips),
+            "mult" => num(b.mult),
+            "dollars" => num(b.dollars),
+            "boss" => b.boss,
+            "disabled" => b.disabled,
+            "triggered" => b.triggered,
+            "prepped" => b.prepped,
+            "eye_hands" => Value::Array(eye.into_iter().map(Value::from).collect()),
+            "mouth_hand" => opt_val(b.mouth_hand.map(HandType::name)),
+            "discards_sub" => opt_num(b.discards_sub),
+            "hands_sub" => opt_num(b.hands_sub),
+        )
     })
 }
 
@@ -677,14 +807,14 @@ pub(crate) fn hands_json(gs: &GameState) -> Value {
                 let s = gs.hand(h);
                 (
                     h.name().to_owned(),
-                    json!({
-                        "level": num(s.level),
-                        "chips": num(s.chips),
-                        "mult": num(s.mult),
-                        "played": num(s.played),
-                        "played_this_round": num(s.played_this_round),
-                        "visible": s.visible,
-                    }),
+                    obj_sorted!(
+                        "chips" => num(s.chips),
+                        "level" => num(s.level),
+                        "mult" => num(s.mult),
+                        "played" => num(s.played),
+                        "played_this_round" => num(s.played_this_round),
+                        "visible" => s.visible,
+                    ),
                 )
             })
             .collect(),
@@ -772,25 +902,26 @@ fn areas_json(gs: &GameState) -> Value {
 
 /// One area's cards, as the snapshot writes them.
 fn area_json(gs: &GameState, a: AreaId) -> Value {
-    let mut cards = cards_json(gs.areas.get(a));
     // Deck and discard hold their cards face down; the snapshot writes them face up.
-    if a.face_down() {
-        for c in cards.as_array_mut().expect("array") {
-            c["facing"] = json!("front");
-        }
-    }
-    cards
+    let force_front = a.face_down();
+    Value::Array(
+        gs.areas
+            .get(a)
+            .iter()
+            .map(|c| card_json_with(c, force_front))
+            .collect(),
+    )
 }
 
 /// The snapshot's `pack` section.
 fn pack_json(gs: &GameState) -> Value {
     gs.pack.as_ref().map_or(Value::Null, |p| {
-        json!({
-            "kind": p.kind,
-            "choices_remaining": num(p.choices_remaining),
-            "dealt": dealt_held(gs),
-            "return_phase": p.return_phase.name(),
-        })
+        obj_sorted!(
+            "choices_remaining" => num(p.choices_remaining),
+            "dealt" => Value::Array(dealt_held(gs).into_iter().map(Value::from).collect()),
+            "kind" => p.kind.as_str(),
+            "return_phase" => p.return_phase.name(),
+        )
     })
 }
 
@@ -813,14 +944,14 @@ fn dealt_held(gs: &GameState) -> Vec<u32> {
 /// The snapshot's `sim.last_score`.
 pub(crate) fn last_score_json(gs: &GameState) -> Value {
     gs.sim.last_score.map_or(Value::Null, |s| {
-        json!({
-            "hand_type": s.hand_type.name(),
-            "chips": num(s.chips),
-            "mult": num(s.mult),
-            "total": num(s.total),
-            "dollars": num(s.dollars),
-            "debuffed": s.debuffed,
-        })
+        obj!(
+            "hand_type" => s.hand_type.name(),
+            "chips" => num(s.chips),
+            "mult" => num(s.mult),
+            "total" => num(s.total),
+            "dollars" => num(s.dollars),
+            "debuffed" => s.debuffed,
+        )
     })
 }
 
@@ -895,8 +1026,8 @@ impl Section {
     /// The section's JSON ([`view`]).
     fn json(self, gs: &GameState) -> Value {
         match self {
-            Section::Schema => json!(SCHEMA),
-            Section::Phase => json!(gs.phase.name()),
+            Section::Schema => Value::from(SCHEMA),
+            Section::Phase => Value::from(gs.phase.name()),
             Section::Run => run_json(gs),
             Section::Game => game_json(gs),
             Section::StartingParams => starting_params_json(gs),
@@ -906,7 +1037,9 @@ impl Section {
             Section::RoundBonus => round_bonus_json(gs),
             Section::Blind => blind_json(gs),
             Section::Hands => hands_json(gs),
-            Section::Tags => json!(gs.tags.iter().map(|t| t.id.key()).collect::<Vec<_>>()),
+            Section::Tags => {
+                Value::Array(gs.tags.iter().map(|t| Value::from(t.id.key())).collect())
+            }
             Section::Sets => sets_json(gs),
             Section::ConsumeableUsage => consumeable_usage_json(gs),
             Section::Areas => areas_json(gs),
@@ -931,107 +1064,107 @@ pub fn view(gs: &GameState, name: &str) -> Option<Value> {
 
 /// A snapshot of the whole run.
 pub fn export(gs: &GameState) -> Value {
-    json!({
-        "schema": SCHEMA,
-        "phase": gs.phase.name(),
-        "run": run_json(gs),
-        "game": game_json(gs),
-        "starting_params": starting_params_json(gs),
-        "modifiers": modifiers_json(gs),
-        "round_resets": round_resets_json(gs),
-        "current_round": current_round_json(gs),
-        "round_bonus": round_bonus_json(gs),
-        "blind": blind_json(gs),
-        "hands": hands_json(gs),
-        "tags": gs.tags.iter().map(|t| json!({"key": t.id.key()})).collect::<Vec<_>>(),
-        "sets": sets_json(gs),
-        "consumeable_usage": consumeable_usage_json(gs),
-        "areas": areas_json(gs),
-        "pack": pack_json(gs),
-        "rng": rng_json(gs),
-        "sim": sim_json(gs),
-    })
+    obj_sorted!(
+        "areas" => areas_json(gs),
+        "blind" => blind_json(gs),
+        "consumeable_usage" => consumeable_usage_json(gs),
+        "current_round" => current_round_json(gs),
+        "game" => game_json(gs),
+        "hands" => hands_json(gs),
+        "modifiers" => modifiers_json(gs),
+        "pack" => pack_json(gs),
+        "phase" => gs.phase.name(),
+        "rng" => rng_json(gs),
+        "round_bonus" => round_bonus_json(gs),
+        "round_resets" => round_resets_json(gs),
+        "run" => run_json(gs),
+        "schema" => SCHEMA,
+        "sets" => sets_json(gs),
+        "sim" => sim_json(gs),
+        "starting_params" => starting_params_json(gs),
+        "tags" => Value::Array(gs.tags.iter().map(|t| obj!("key" => t.id.key())).collect()),
+    )
 }
 
 /// The snapshot's `run` section.
 fn run_json(gs: &GameState) -> Value {
-    json!({
-        "seed": gs.rng.seed_str(),
-        "back": gs.back.key(),
-        "stake": num(gs.stake),
-        "challenge": gs.challenge,
-        "win_ante": num(gs.win_ante),
-        "won": gs.won,
-    })
+    obj_sorted!(
+        "back" => gs.back.key(),
+        "challenge" => opt_val(gs.challenge.as_deref()),
+        "seed" => gs.rng.seed_str(),
+        "stake" => num(gs.stake),
+        "win_ante" => num(gs.win_ante),
+        "won" => gs.won,
+    )
 }
 
 /// The snapshot's `game` section.
 fn game_json(gs: &GameState) -> Value {
-    json!({
-        "dollars": num(gs.dollars),
-        "chips": num(gs.chips),
-        "round": num(gs.round),
-        "skips": num(gs.skips),
-        "hands_played": num(gs.hands_played),
-        "unused_discards": num(gs.unused_discards),
-        "interest_cap": num(gs.interest_cap),
-        "interest_amount": num(gs.interest_amount),
-        "discount_percent": num(gs.discount_percent),
-        "inflation": num(gs.inflation),
-        "rental_rate": num(gs.rental_rate),
-        "bankrupt_at": num(gs.bankrupt_at),
-        "base_reroll_cost": num(gs.base_reroll_cost),
-        "edition_rate": num(gs.edition_rate),
-        "joker_rate": num(gs.joker_rate),
-        "tarot_rate": num(gs.tarot_rate),
-        "planet_rate": num(gs.planet_rate),
-        "spectral_rate": num(gs.spectral_rate),
-        "playing_card_rate": num(gs.playing_card_rate),
-        "probabilities_normal": num(gs.probabilities_normal),
-        "hand_size": num(gs.hand_size),
-        "hand_sort": gs.hand_sort.name(),
-        "joker_slots": num(gs.joker_slots),
-        "consumable_slots": num(gs.consumable_slots),
-        "starting_deck_size": num(gs.starting_deck_size),
-        "last_tarot_planet": gs.last_tarot_planet.map(CenterId::key),
-        "last_hand_played": gs.last_hand_played.map(HandType::name),
-        "pack_size": num(gs.pack_size),
-        "ecto_minus": num(gs.ecto_minus),
-        "perishable_rounds": num(gs.perishable_rounds),
-        "blind_on_deck": gs.blind_on_deck.map(BlindSlot::name),
-        "shop_joker_max": num(gs.shop_joker_max),
-        "first_shop_buffoon": gs.first_shop_buffoon,
-        "orbital_choices": Value::Object(
+    obj_sorted!(
+        "bankrupt_at" => num(gs.bankrupt_at),
+        "base_reroll_cost" => num(gs.base_reroll_cost),
+        "blind_on_deck" => opt_val(gs.blind_on_deck.map(BlindSlot::name)),
+        "chips" => num(gs.chips),
+        "consumable_slots" => num(gs.consumable_slots),
+        "discount_percent" => num(gs.discount_percent),
+        "dollars" => num(gs.dollars),
+        "ecto_minus" => num(gs.ecto_minus),
+        "edition_rate" => num(gs.edition_rate),
+        "first_shop_buffoon" => gs.first_shop_buffoon,
+        "hand_size" => num(gs.hand_size),
+        "hand_sort" => gs.hand_sort.name(),
+        "hands_played" => num(gs.hands_played),
+        "inflation" => num(gs.inflation),
+        "interest_amount" => num(gs.interest_amount),
+        "interest_cap" => num(gs.interest_cap),
+        "joker_rate" => num(gs.joker_rate),
+        "joker_slots" => num(gs.joker_slots),
+        "last_hand_played" => opt_val(gs.last_hand_played.map(HandType::name)),
+        "last_tarot_planet" => opt_val(gs.last_tarot_planet.map(CenterId::key)),
+        "orbital_choices" => Value::Object(
             gs.orbital_choices
                 .iter()
                 .map(|(ante, hands)| {
                     let m: Map<String, Value> = BlindSlot::ALL
                         .iter()
                         .zip(hands)
-                        .map(|(s, h)| (s.name().to_owned(), json!(h.name())))
+                        .map(|(s, h)| (s.name().to_owned(), Value::from(h.name())))
                         .collect();
                     (ante.clone(), Value::Object(m))
                 })
                 .collect(),
         ),
-    })
+        "pack_size" => num(gs.pack_size),
+        "perishable_rounds" => num(gs.perishable_rounds),
+        "planet_rate" => num(gs.planet_rate),
+        "playing_card_rate" => num(gs.playing_card_rate),
+        "probabilities_normal" => num(gs.probabilities_normal),
+        "rental_rate" => num(gs.rental_rate),
+        "round" => num(gs.round),
+        "shop_joker_max" => num(gs.shop_joker_max),
+        "skips" => num(gs.skips),
+        "spectral_rate" => num(gs.spectral_rate),
+        "starting_deck_size" => num(gs.starting_deck_size),
+        "tarot_rate" => num(gs.tarot_rate),
+        "unused_discards" => num(gs.unused_discards),
+    )
 }
 
 /// The snapshot's `starting_params` section.
 fn starting_params_json(gs: &GameState) -> Value {
     let sp = &gs.starting_params;
-    json!({
-        "dollars": num(sp.dollars),
-        "hand_size": num(sp.hand_size),
-        "discards": num(sp.discards),
-        "hands": num(sp.hands),
-        "reroll_cost": num(sp.reroll_cost),
-        "joker_slots": num(sp.joker_slots),
-        "consumable_slots": num(sp.consumable_slots),
-        "ante_scaling": num(sp.ante_scaling),
-        "no_faces": sp.no_faces,
-        "erratic_suits_and_ranks": sp.erratic_suits_and_ranks,
-    })
+    obj_sorted!(
+        "ante_scaling" => num(sp.ante_scaling),
+        "consumable_slots" => num(sp.consumable_slots),
+        "discards" => num(sp.discards),
+        "dollars" => num(sp.dollars),
+        "erratic_suits_and_ranks" => sp.erratic_suits_and_ranks,
+        "hand_size" => num(sp.hand_size),
+        "hands" => num(sp.hands),
+        "joker_slots" => num(sp.joker_slots),
+        "no_faces" => sp.no_faces,
+        "reroll_cost" => num(sp.reroll_cost),
+    )
 }
 
 /// The snapshot's `modifiers` section.
@@ -1049,80 +1182,113 @@ fn round_resets_json(gs: &GameState) -> Value {
     let rr = &gs.round_resets;
     let blind_states: Map<String, Value> = BlindSlot::ALL
         .iter()
-        .map(|&s| (s.name().to_owned(), json!(rr.blind_state(s))))
+        .map(|&s| (s.name().to_owned(), Value::from(rr.blind_state(s))))
         .collect();
     // Python stores Small/Big/Boss choices; Boss is absent until rolled.
     let mut choices = Map::new();
     for s in BlindSlot::ALL {
         if let Some(b) = rr.blind_choice(s) {
-            choices.insert(s.name().to_owned(), json!(b.key()));
+            choices.insert(s.name().to_owned(), Value::from(b.key()));
         }
     }
     let blind_tags = rr.blind_tags.map_or(Value::Null, |tags| {
-        json!({
-            "Small": tags[0].map(TagId::key),
-            "Big": tags[1].map(TagId::key),
-        })
+        obj!(
+            "Small" => opt_val(tags[0].map(TagId::key)),
+            "Big" => opt_val(tags[1].map(TagId::key)),
+        )
     });
-    json!({
-        "hands": num(rr.hands),
-        "discards": num(rr.discards),
-        "reroll_cost": num(rr.reroll_cost),
-        "temp_reroll_cost": opt_num(rr.temp_reroll_cost),
-        "temp_handsize": opt_num(rr.temp_handsize),
-        "ante": num(rr.ante),
-        "blind_ante": num(rr.blind_ante),
-        "blind_states": blind_states,
-        "blind_choices": Value::Object(choices),
-        "blind_tags": blind_tags,
-        "boss_rerolled": rr.boss_rerolled,
-    })
+    obj_sorted!(
+        "ante" => num(rr.ante),
+        "blind_ante" => num(rr.blind_ante),
+        "blind_choices" => Value::Object(choices),
+        "blind_states" => Value::Object(blind_states),
+        "blind_tags" => blind_tags,
+        "boss_rerolled" => rr.boss_rerolled,
+        "discards" => num(rr.discards),
+        "hands" => num(rr.hands),
+        "reroll_cost" => num(rr.reroll_cost),
+        "temp_handsize" => opt_num(rr.temp_handsize),
+        "temp_reroll_cost" => opt_num(rr.temp_reroll_cost),
+    )
 }
 
 /// The snapshot's `current_round` section.
 fn current_round_json(gs: &GameState) -> Value {
     let cr = &gs.current_round;
-    json!({
-        "hands_left": num(cr.hands_left),
-        "hands_played": num(cr.hands_played),
-        "discards_left": num(cr.discards_left),
-        "discards_used": num(cr.discards_used),
-        "reroll_cost": num(cr.reroll_cost),
-        "reroll_cost_increase": num(cr.reroll_cost_increase),
-        "free_rerolls": num(cr.free_rerolls),
-        "jokers_purchased": num(cr.jokers_purchased),
-        "voucher": cr.voucher.map(CenterId::key),
-        "most_played_poker_hand": cr.most_played_poker_hand.name(),
-        "idol_card": {"suit": cr.idol_card.0.name(), "rank": cr.idol_card.1.name(), "id": cr.idol_card.1.id()},
-        "mail_card": {"rank": cr.mail_card.name(), "id": cr.mail_card.id()},
-        "ancient_card": {"suit": cr.ancient_card.map(Suit::name)},
-        "castle_card": {"suit": cr.castle_card.name()},
-    })
+    obj_sorted!(
+        "ancient_card" => obj_sorted!("suit" => opt_val(cr.ancient_card.map(Suit::name))),
+        "castle_card" => obj_sorted!("suit" => cr.castle_card.name()),
+        "discards_left" => num(cr.discards_left),
+        "discards_used" => num(cr.discards_used),
+        "free_rerolls" => num(cr.free_rerolls),
+        "hands_left" => num(cr.hands_left),
+        "hands_played" => num(cr.hands_played),
+        "idol_card" => obj_sorted!("id" => cr.idol_card.1.id(), "rank" => cr.idol_card.1.name(), "suit" => cr.idol_card.0.name()),
+        "jokers_purchased" => num(cr.jokers_purchased),
+        "mail_card" => obj_sorted!("id" => cr.mail_card.id(), "rank" => cr.mail_card.name()),
+        "most_played_poker_hand" => cr.most_played_poker_hand.name(),
+        "reroll_cost" => num(cr.reroll_cost),
+        "reroll_cost_increase" => num(cr.reroll_cost_increase),
+        "voucher" => opt_val(cr.voucher.map(CenterId::key)),
+    )
 }
 
 /// The snapshot's `round_bonus` section.
 fn round_bonus_json(gs: &GameState) -> Value {
-    json!({"next_hands": num(gs.round_bonus.next_hands), "discards": num(gs.round_bonus.discards)})
+    obj_sorted!("discards" => num(gs.round_bonus.discards), "next_hands" => num(gs.round_bonus.next_hands))
 }
 
 /// The snapshot's `sets` section.
 fn sets_json(gs: &GameState) -> Value {
-    json!({
-        "used_jokers": gs.sets.used_jokers.sorted_keys().into_iter().filter(|k| pool_read(k)).collect::<Vec<_>>(),
-        "used_vouchers": gs.sets.used_vouchers.sorted_keys(),
-        "banned_keys": gs.sets.banned_keys.iter().collect::<Vec<_>>(),
-        "pool_flags": Value::Object(gs.sets.pool_flags.iter().map(|(k, v)| (k.clone(), lua_value_json(v))).collect()),
-        "bosses_used": Value::Object(gs.sets.bosses_used.iter().map(|(b, v)| (b.key().to_owned(), num(v))).collect()),
-    })
+    obj_sorted!(
+        "banned_keys" => Value::Array(
+            gs.sets
+                .banned_keys
+                .iter()
+                .map(|k| Value::String(k.clone()))
+                .collect(),
+        ),
+        "bosses_used" => Value::Object(
+            gs.sets
+                .bosses_used
+                .iter()
+                .map(|(b, v)| (b.key().to_owned(), num(v)))
+                .collect(),
+        ),
+        "pool_flags" => Value::Object(
+            gs.sets
+                .pool_flags
+                .iter()
+                .map(|(k, v)| (k.clone(), lua_value_json(v)))
+                .collect(),
+        ),
+        "used_jokers" => Value::Array(
+            gs.sets
+                .used_jokers
+                .sorted_keys()
+                .into_iter()
+                .filter(|k| pool_read(k))
+                .map(Value::from)
+                .collect(),
+        ),
+        "used_vouchers" => Value::Array(
+            gs.sets
+                .used_vouchers
+                .sorted_keys()
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+    )
 }
 
 /// The snapshot's `consumeable_usage` section.
 fn consumeable_usage_json(gs: &GameState) -> Value {
     let u = &gs.consumeable_usage;
-    json!({
-        "by_key": Value::Object(u.by_key.iter().map(|(k, v)| ((*k).to_owned(), num(*v))).collect()),
-        "totals": Value::Object(u.totals.iter().map(|(k, v)| (k.clone(), num(*v))).collect()),
-    })
+    obj_sorted!(
+        "by_key" => Value::Object(u.by_key.iter().map(|(k, v)| ((*k).to_owned(), num(*v))).collect()),
+        "totals" => Value::Object(u.totals.iter().map(|(k, v)| (k.clone(), num(*v))).collect()),
+    )
 }
 
 /// The snapshot's `rng` section.
@@ -1132,28 +1298,28 @@ fn rng_json(gs: &GameState) -> Value {
         .streams()
         .map(|(k, v)| (k.to_owned(), num(v)))
         .collect();
-    json!({
-        "seed": gs.rng.seed_str(),
-        "hashed_seed": num(gs.rng.hashed_seed()),
-        "streams": streams,
-    })
+    obj_sorted!(
+        "hashed_seed" => num(gs.rng.hashed_seed()),
+        "seed" => gs.rng.seed_str(),
+        "streams" => Value::Object(streams),
+    )
 }
 
 /// The snapshot's `sim` section.
 fn sim_json(gs: &GameState) -> Value {
     let sim = &gs.sim;
-    json!({
-        "next_sort_id": sim.next_sort_id,
-        "pending_tag_packs": sim.pending_tag_packs.iter().map(|c| c.key()).collect::<Vec<_>>(),
-        "pending_deck_bottom": cards_json(&sim.pending_deck_bottom),
-        "shop_d6ed": sim.shop_d6ed,
-        "shop_free": sim.shop_free,
-        "hand_last_poll_size": num(sim.hand_last_poll_size),
-        "last_blind_was_boss": sim.last_blind_was_boss,
-        "pending_cashout": num(sim.pending_cashout),
-        "last_score": last_score_json(gs),
-        "tag_history": sim.tag_history.iter().map(|t| t.key()).collect::<Vec<_>>(),
-    })
+    obj_sorted!(
+        "hand_last_poll_size" => num(sim.hand_last_poll_size),
+        "last_blind_was_boss" => sim.last_blind_was_boss,
+        "last_score" => last_score_json(gs),
+        "next_sort_id" => sim.next_sort_id,
+        "pending_cashout" => num(sim.pending_cashout),
+        "pending_deck_bottom" => cards_json(&sim.pending_deck_bottom),
+        "pending_tag_packs" => Value::Array(sim.pending_tag_packs.iter().map(|c| Value::from(c.key())).collect()),
+        "shop_d6ed" => sim.shop_d6ed,
+        "shop_free" => sim.shop_free,
+        "tag_history" => Value::Array(sim.tag_history.iter().map(|t| Value::from(t.key())).collect()),
+    )
 }
 
 fn str_list<'a>(v: &'a [Value], path: &str) -> Result<Vec<&'a str>> {
@@ -1526,8 +1692,9 @@ fn hands_from(v: &Value) -> Result<[HandState; 12]> {
         visible: false,
     }; 12];
     for h in HandType::ALL {
-        let p = format!("$.hands.{}", h.name());
-        let mut e = Obj::new(hs.field(h.name())?, &p)?;
+        let root = Path::Str("$.hands");
+        let p = Path::Field(&root, h.name());
+        let mut e = Obj::at(hs.field(h.name())?, p)?;
         hands[h.index()] = HandState {
             level: e.num("level")?,
             chips: e.num("chips")?,
@@ -1638,11 +1805,12 @@ fn consumeable_usage_from(v: &Value) -> Result<ConsumeableUsage> {
 /// One area's cards. The deck and the discard pile hold theirs face down; the snapshot writes
 /// them face up.
 fn area_from(v: &Value, a: AreaId) -> Result<Vec<Card>> {
-    let p = format!("$.areas.{}", a.name());
+    let root = Path::Str("$.areas");
+    let p = Path::Field(&root, a.name());
     let Some(list) = v.as_array() else {
         return err(format!("{p}: expected an array"));
     };
-    let mut cards = cards_from(list, &p)?;
+    let mut cards = cards_from(list, p)?;
     if a.face_down() {
         for c in &mut cards {
             c.facing = Facing::Back;
@@ -1735,7 +1903,7 @@ fn sim_from(v: &Value) -> Result<SimState> {
             .collect::<Result<_>>()?,
         pending_deck_bottom: cards_from(
             s.arr("pending_deck_bottom")?,
-            "$.sim.pending_deck_bottom",
+            Path::Str("$.sim.pending_deck_bottom"),
         )?,
         shop_d6ed: s.bool("shop_d6ed")?,
         shop_free: s.bool("shop_free")?,
@@ -2113,6 +2281,8 @@ fn infer_wheel_flipped(gs: &mut GameState, hand: bool, discard: bool) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
