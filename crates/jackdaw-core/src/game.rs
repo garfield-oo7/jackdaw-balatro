@@ -244,12 +244,18 @@ impl Game {
     /// (card.lua:4158), for a snapshot that was edited (the engine itself never leaves such a
     /// card undebuffed, `update_cards`), then a frame of `Card:update`.
     pub(crate) fn load_card_passes(&mut self) {
+        let mut to_debuff = crate::area::Ids::from_slice(&[]);
         for a in AreaId::PLAYING {
-            self.gs.areas.get_mut(a).for_each(|c| {
-                if c.ability.perma_debuff {
-                    c.debuff = true;
+            for c in self.gs.areas.get(a) {
+                if c.ability.perma_debuff && !c.debuff {
+                    to_debuff.push(c.sort_id);
                 }
-            });
+            }
+        }
+        for id in to_debuff {
+            if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                c.debuff = true;
+            }
         }
         self.update_cards();
     }

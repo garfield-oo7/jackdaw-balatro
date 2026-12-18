@@ -51,7 +51,9 @@ impl Game {
         let id = card.sort_id;
         if card.ability.perishable && card.ability.perish_tally.unwrap_or(0.0) <= 0.0 {
             if !card.debuff {
-                self.gs.areas.get_mut(area)[i].debuff = true;
+                if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                    c.debuff = true;
+                }
                 if area == AreaId::Jokers {
                     self.remove_from_deck(id, true);
                 }
@@ -68,11 +70,11 @@ impl Game {
                     self.add_to_deck(id, true);
                 }
                 // The passives may have moved cards: find this one again.
-                if let Some(c) = self.gs.areas.card_mut(id) {
+                if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
                     c.debuff = should_debuff;
                 }
-            } else {
-                self.gs.areas.get_mut(area)[i].debuff = should_debuff;
+            } else if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                c.debuff = should_debuff;
             }
         }
     }
@@ -274,8 +276,12 @@ impl Game {
         false
     }
 
-    /// Refresh `G.deck.config.card_limit` (`cardarea.lua:47-51, 263`). Only BalatroBot's view
-    /// reads it.
+    /// One frame of `Card:update` for every card (card.lua:4157-4248): the values some cards keep
+    /// fresh every frame. Lua runs it after the frame's event and state handler, so a card's
+    /// code sees the values as of the end of the previous event.
+    /// Refresh only `rt.areas.deck_limit` (the cheap half of `update_cards` when no tally-bearing
+    /// card is held).
+    #[inline]
     pub(crate) fn update_deck_limit(&mut self) {
         let deck = self.gs.areas.deck().len() as f64;
         let playing = (AreaId::PLAYING
@@ -287,43 +293,54 @@ impl Game {
         memo.deck_limit = memo.deck_limit.max(deck).min(playing);
     }
 
-    /// One frame of `Card:update` for every card (card.lua:4157-4248): the values some cards keep
-    /// fresh every frame. Lua runs it after the frame's event and state handler, so a card's
-    /// code sees the values as of the end of the previous event.
     pub(crate) fn update_cards(&mut self) {
+        // `G.deck.config.card_limit`: an emplace that overfills the deck raised it
+        // (cardarea.lua:47-51), and this frame's `CardArea:update` lowers it to the run's
+        // playing cards (cardarea.lua:263). Only BalatroBot's view reads it.
         self.update_deck_limit();
         // `if self.ability.perma_debuff then self.debuff = true end` (card.lua:4158) needs no
         // pass here: set_debuff never clears a perma_debuff card's debuff, the copies (Death,
         // copy_card) carry the debuff with the ability, and a snapshot load runs the pass once
         // (`from_state`).
         use jackdaw_data::centers::{
-            C_BASE, C_TEMPERANCE, J_CLOUD_9, J_DRIVERS_LICENSE, J_STEEL_JOKER, J_STENCIL, J_STONE,
-            J_SWASHBUCKLER, J_THROWBACK, M_STEEL, M_STONE,
+            C_TEMPERANCE, J_CLOUD_9, J_DRIVERS_LICENSE, J_STEEL_JOKER, J_STENCIL, J_STONE,
+            J_SWASHBUCKLER, J_THROWBACK,
         };
         // The cards with per-frame values, one bit each (each name has a single center). They
         // are jokers and a Tarot: never in the deck, hand, discard pile or play.
-        let bit = |c: &crate::card::Card| -> u8 {
-            match c.center {
-                J_STEEL_JOKER => 1,
-                J_STONE => 2,
-                J_CLOUD_9 => 4,
-                J_DRIVERS_LICENSE => 8,
-                J_STENCIL => 16,
-                J_SWASHBUCKLER => 32,
-                J_THROWBACK => 64,
-                C_TEMPERANCE => 128,
-                _ => 0,
-            }
-        };
         let mut present = 0u8;
         for a in AreaId::NOT_PLAYING {
-            for c in self.gs.areas.get(a) {
-                present |= bit(c);
+            let area = self.gs.areas.get(a);
+            if area.is_empty() {
+                continue;
+            }
+            for c in area {
+                present |= match c.center {
+                    J_STEEL_JOKER => 1,
+                    J_STONE => 2,
+                    J_CLOUD_9 => 4,
+                    J_DRIVERS_LICENSE => 8,
+                    J_STENCIL => 16,
+                    J_SWASHBUCKLER => 32,
+                    J_THROWBACK => 64,
+                    C_TEMPERANCE => 128,
+                    _ => 0,
+                };
             }
         }
         if present == 0 {
             return;
         }
+        self.update_cards_tally(present);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_cards_tally(&mut self, present: u8) {
+        use jackdaw_data::centers::{
+            C_BASE, C_TEMPERANCE, J_CLOUD_9, J_DRIVERS_LICENSE, J_STEEL_JOKER, J_STENCIL, J_STONE,
+            J_SWASHBUCKLER, J_THROWBACK, M_STEEL, M_STONE,
+        };
         let count = |g: &Game, f: &dyn Fn(&crate::card::Card) -> bool| {
             g.playing_cards().filter(|c| f(c)).count() as f64
         };
@@ -356,33 +373,92 @@ impl Game {
             &[]
         };
         let skips = self.gs.skips;
+        enum Update {
+            Tally(u32, crate::card::OptF64),
+            XMult(u32, f64),
+            Mult(u32, f64),
+        }
+        let mut updates = Vec::new();
         for a in AreaId::NOT_PLAYING {
-            self.gs.areas.get_mut(a).for_each(|c| {
+            for c in self.gs.areas.get(a) {
                 match c.center {
                     C_TEMPERANCE => {
                         let cap = c.ability.extra.num().unwrap_or(0.0);
-                        c.ability.tally = crate::card::OptF64::some(joker_sell.min(cap));
+                        let v = crate::card::OptF64::some(joker_sell.min(cap));
+                        if c.ability.tally.get().map(f64::to_bits) != v.get().map(f64::to_bits) {
+                            updates.push(Update::Tally(c.sort_id, v));
+                        }
                     }
                     J_THROWBACK => {
-                        c.ability.x_mult = 1.0 + skips * c.ability.extra.num().unwrap_or(0.0);
+                        let v = 1.0 + skips * c.ability.extra.num().unwrap_or(0.0);
+                        if c.ability.x_mult.to_bits() != v.to_bits() {
+                            updates.push(Update::XMult(c.sort_id, v));
+                        }
                     }
-                    J_DRIVERS_LICENSE => c.ability.tally = driver.into(),
-                    J_STEEL_JOKER => c.ability.tally = steel.into(),
-                    J_CLOUD_9 => c.ability.tally = nine.into(),
-                    J_STONE => c.ability.tally = stone.into(),
-                    J_STENCIL => c.ability.x_mult = (joker_limit - n_jokers) + stencils,
+                    J_DRIVERS_LICENSE => {
+                        let v: crate::card::OptF64 = driver.into();
+                        if c.ability.tally.get().map(f64::to_bits) != v.get().map(f64::to_bits) {
+                            updates.push(Update::Tally(c.sort_id, v));
+                        }
+                    }
+                    J_STEEL_JOKER => {
+                        let v: crate::card::OptF64 = steel.into();
+                        if c.ability.tally.get().map(f64::to_bits) != v.get().map(f64::to_bits) {
+                            updates.push(Update::Tally(c.sort_id, v));
+                        }
+                    }
+                    J_CLOUD_9 => {
+                        let v: crate::card::OptF64 = nine.into();
+                        if c.ability.tally.get().map(f64::to_bits) != v.get().map(f64::to_bits) {
+                            updates.push(Update::Tally(c.sort_id, v));
+                        }
+                    }
+                    J_STONE => {
+                        let v: crate::card::OptF64 = stone.into();
+                        if c.ability.tally.get().map(f64::to_bits) != v.get().map(f64::to_bits) {
+                            updates.push(Update::Tally(c.sort_id, v));
+                        }
+                    }
+                    J_STENCIL => {
+                        let v = (joker_limit - n_jokers) + stencils;
+                        if c.ability.x_mult.to_bits() != v.to_bits() {
+                            updates.push(Update::XMult(c.sort_id, v));
+                        }
+                    }
                     J_SWASHBUCKLER => {
                         // Every other card in G.jokers, debuffed or not.
                         let own = c.sort_id;
-                        c.ability.mult = sells
+                        let v: f64 = sells
                             .iter()
                             .filter(|(id, _)| *id != own)
                             .map(|(_, s)| s)
                             .sum();
+                        if c.ability.mult.to_bits() != v.to_bits() {
+                            updates.push(Update::Mult(c.sort_id, v));
+                        }
                     }
                     _ => {}
                 }
-            });
+            }
+        }
+        for u in updates {
+            match u {
+                Update::Tally(id, v) => {
+                    if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                        c.ability.tally = v;
+                    }
+                }
+                Update::XMult(id, v) => {
+                    if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                        c.ability.x_mult = v;
+                    }
+                }
+                Update::Mult(id, v) => {
+                    if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                        c.ability.mult = v;
+                    }
+                }
+            }
         }
     }
 

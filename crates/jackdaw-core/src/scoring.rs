@@ -173,12 +173,49 @@ impl Game {
     /// `eval_card(card, {cardarea = G.play, ...})` for a scoring playing card.
     fn eval_played_card(&mut self, id: u32) -> Effect {
         let mut ret = Effect::default();
-        let normal = self.gs.probabilities_normal;
-        let Some((area, i)) = self.gs.areas.locate(id) else {
+        let Some(card_ro) = self.gs.areas.card(id) else {
             return ret;
         };
+        let is_lucky = !card_ro.debuff && card_ro.effect() == Some("Lucky Card");
+        if !is_lucky {
+            let chips = card_ro.get_chip_bonus();
+            if chips > 0.0 {
+                ret.chips = Some(chips);
+            }
+            if !card_ro.debuff && !card_ro.is_joker() && card_ro.ability.mult > 0.0 {
+                ret.mult = Some(card_ro.ability.mult);
+            }
+            let x_mult = card_ro.get_chip_x_mult();
+            if x_mult > 0.0 {
+                ret.x_mult = Some(x_mult);
+            }
+            let mut p_dollars = 0.0;
+            if !card_ro.debuff {
+                if card_ro.seal == Some(crate::card::Seal::Gold) {
+                    p_dollars += 3.0;
+                }
+                if card_ro.ability.p_dollars > 0.0 {
+                    p_dollars += card_ro.ability.p_dollars;
+                }
+            }
+            ret.edition = card_ro.get_edition().map(|e| EditionMods {
+                chip_mod: e.chips.get(),
+                mult_mod: e.mult.get(),
+                x_mult_mod: e.x_mult.get(),
+            });
+            if p_dollars > 0.0 {
+                ret.p_dollars = Some(p_dollars);
+                // Card:get_p_dollars feeds the dollar buffer (card.lua:1084-1087).
+                self.rt.dollar_buffer += p_dollars;
+                self.queue(Event::ClearDollarBuffer);
+            }
+            return ret;
+        }
+        let normal = self.gs.probabilities_normal;
         let rng = &mut self.gs.rng;
-        let card = &mut self.gs.areas.get_mut(area)[i];
+        let Some(card) = self.gs.areas.card_mut(id) else {
+            return ret;
+        };
         let chips = card.get_chip_bonus();
         if chips > 0.0 {
             ret.chips = Some(chips);
@@ -192,13 +229,17 @@ impl Game {
             ret.x_mult = Some(x_mult);
         }
         let p_dollars = card.get_p_dollars(rng, normal);
+        ret.edition = card.get_edition().map(|e| EditionMods {
+            chip_mod: e.chips.get(),
+            mult_mod: e.mult.get(),
+            x_mult_mod: e.x_mult.get(),
+        });
         if p_dollars > 0.0 {
             ret.p_dollars = Some(p_dollars);
             // Card:get_p_dollars feeds the dollar buffer (card.lua:1084-1087).
             self.rt.dollar_buffer += p_dollars;
             self.queue(Event::ClearDollarBuffer);
         }
-        ret.edition = self.edition_mods(id);
         ret
     }
 
@@ -424,7 +465,9 @@ impl Game {
                             }
                         }
                     }
-                    if let Some(c) = self.gs.areas.card_mut(id) {
+                    if self.gs.areas.card(id).is_some_and(|c| c.lucky_trigger)
+                        && let Some(c) = self.gs.areas.card_mut(id)
+                    {
                         c.lucky_trigger = false;
                     }
                     for (n, e) in std::iter::once(&card_eff)

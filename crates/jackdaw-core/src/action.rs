@@ -228,6 +228,7 @@ impl Game {
             return unported(what);
         }
         *self = next;
+        self.gs.areas.flush_if_unique();
         Ok(())
     }
 
