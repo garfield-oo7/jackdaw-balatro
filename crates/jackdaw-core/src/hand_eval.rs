@@ -256,18 +256,6 @@ impl PokerHands {
         m
     }
 
-    /// Build a `PokerHands` whose `contains(h)` bits match `mask` (used only when a held joker
-    /// inspects `ctx.has_hand`).
-    pub(crate) fn from_mask(mask: u16) -> PokerHands {
-        let mut r = PokerHands::default();
-        for h in HandType::ALL {
-            if (mask & (1u16 << h.index())) != 0 {
-                r.by_type[h.index()].len = 1;
-            }
-        }
-        r
-    }
-
     fn set(&mut self, hand: HandType, groups: Groups) {
         self.by_type[hand.index()] = groups;
     }
@@ -598,43 +586,19 @@ pub(crate) struct HandSummary {
 
 /// Evaluate `cards` directly into a [`HandSummary`] without constructing `EvalCards` or the
 /// 588-byte `PokerHands` table. Exact match with [`get_poker_hand_info`] for every hand.
-pub(crate) fn get_poker_hand_summary_from_cards(
-    cards: crate::area::Cards<'_>,
+pub(crate) fn get_poker_hand_summary_from_slice(
+    cards: &[&crate::card::Card],
     smeared: bool,
     flags: EvalFlags,
 ) -> HandSummary {
     use HandType::*;
     let n = cards.len();
-    if n == 0 {
-        return HandSummary {
-            hand: None,
-            mask: 0,
-            scoring: Group::default(),
-            royal: false,
-        };
-    }
-    if n > 5 {
-        let eval_cards: EvalCards = cards
-            .iter()
-            .map(|c| EvalCard {
-                id: c.get_id(),
-                flush_suits: c.flush_suits(smeared),
-                nominal: c.get_nominal(false),
-            })
-            .collect();
-        let info = get_poker_hand_info(&eval_cards, flags);
-        return HandSummary {
-            hand: info.hand,
-            mask: info.poker_hands.mask(),
-            scoring: info.scoring,
-            royal: info.royal,
-        };
-    }
+    debug_assert!((1..=5).contains(&n));
 
     let mut ids = [None; 5];
     let mut count = [0u8; 15];
     let mut rank_mask = 0u16;
-    for (i, c) in cards.iter().enumerate() {
+    for (i, &c) in cards.iter().enumerate() {
         // Match `eval_cards` -> `Card::get_nominal` panic behavior on accepted snapshots whose
         // played card has no `base`.
         let _ = c.base.as_ref().expect("get_nominal on a playing card");
@@ -673,7 +637,7 @@ pub(crate) fn get_poker_hand_summary_from_cards(
         None
     } else if need == 5 {
         let mut common = 0x0Fu8;
-        for c in cards {
+        for &c in cards {
             common &= c.flush_suits(smeared);
             if common == 0 {
                 break;
@@ -690,7 +654,7 @@ pub(crate) fn get_poker_hand_summary_from_cards(
         }
     } else {
         let mut fs = [0u8; 5];
-        for (dst, c) in fs[..n].iter_mut().zip(cards) {
+        for (dst, &c) in fs[..n].iter_mut().zip(cards) {
             *dst = c.flush_suits(smeared);
         }
         let mut found = None;
@@ -830,8 +794,8 @@ pub(crate) fn get_poker_hand_summary_from_cards(
         HighCard => {
             let mut best_i = 0usize;
             let mut best_nom = cards[0].get_nominal(false);
-            for i in 1..n {
-                let nom = cards[i].get_nominal(false);
+            for (i, c) in cards.iter().enumerate().take(n).skip(1) {
+                let nom = c.get_nominal(false);
                 if nom > best_nom {
                     best_nom = nom;
                     best_i = i;
@@ -853,6 +817,46 @@ pub(crate) fn get_poker_hand_summary_from_cards(
         scoring,
         royal,
     }
+}
+
+/// Evaluate `cards` directly into a [`HandSummary`] without constructing `EvalCards` or the
+/// 588-byte `PokerHands` table. Exact match with [`get_poker_hand_info`] for every hand.
+pub(crate) fn get_poker_hand_summary_from_cards(
+    cards: crate::area::Cards<'_>,
+    smeared: bool,
+    flags: EvalFlags,
+) -> HandSummary {
+    let n = cards.len();
+    if n == 0 {
+        return HandSummary {
+            hand: None,
+            mask: 0,
+            scoring: Group::default(),
+            royal: false,
+        };
+    }
+    if n > 5 {
+        let eval_cards: EvalCards = cards
+            .iter()
+            .map(|c| EvalCard {
+                id: c.get_id(),
+                flush_suits: c.flush_suits(smeared),
+                nominal: c.get_nominal(false),
+            })
+            .collect();
+        let info = get_poker_hand_info(&eval_cards, flags);
+        return HandSummary {
+            hand: info.hand,
+            mask: info.poker_hands.mask(),
+            scoring: info.scoring,
+            royal: info.royal,
+        };
+    }
+    let mut refs: [&crate::card::Card; 5] = [&cards[0]; 5];
+    for (i, dst) in refs[1..n].iter_mut().enumerate() {
+        *dst = &cards[i + 1];
+    }
+    get_poker_hand_summary_from_slice(&refs[..n], smeared, flags)
 }
 
 #[cfg(test)]

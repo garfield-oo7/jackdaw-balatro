@@ -351,6 +351,88 @@ impl Game {
         Ok(())
     }
 
+    /// Lightweight [`Game::debug_set_hand`] for temporary scoring boards (`Game::score_play_only`):
+    /// rearranges `Hand` and `Deck` without materializing the shared CoW card arena or re-running
+    /// `load_card_passes` (moving cards between `Hand` and `Deck` leaves `AreaId::PLAYING`
+    /// tallies unchanged when the source board is already settled).
+    pub fn debug_set_hand_for_scoring(&mut self, sort_ids: &[u32]) -> Result<(), StepError> {
+        if self.gs.phase != Phase::SelectingHand {
+            return Err(StepError::Illegal(format!(
+                "the hand is set only in selecting_hand, not {}",
+                self.gs.phase.name()
+            )));
+        }
+        let had_highlights = !self.rt.highlighted.is_empty();
+        let any_old_forced = had_highlights
+            && self
+                .gs
+                .areas
+                .hand()
+                .iter()
+                .any(|c| c.ability.forced_selection);
+        let was_forced = if any_old_forced {
+            self.forced_cards()
+        } else {
+            Vec::new()
+        };
+        self.gs
+            .areas
+            .set_hand_from_deck_for_scoring(sort_ids)
+            .map_err(StepError::Illegal)?;
+        if had_highlights
+            || self
+                .gs
+                .areas
+                .hand()
+                .iter()
+                .any(|c| c.ability.forced_selection)
+        {
+            self.refresh_highlights(&was_forced);
+        }
+        Ok(())
+    }
+
+    /// Delete every face-down card from `Hand` (leaving them in neither `Hand` nor `Deck`),
+    /// reproducing `edit_dict` + `replace_state` for face-down scoring boards without a JSON
+    /// snapshot round-trip.
+    pub fn debug_drop_face_down_hand(&mut self) {
+        let had_highlights = !self.rt.highlighted.is_empty();
+        let was_forced = if had_highlights
+            && self
+                .gs
+                .areas
+                .hand()
+                .iter()
+                .any(|c| c.ability.forced_selection)
+        {
+            self.forced_cards()
+        } else {
+            Vec::new()
+        };
+        let mut i = self.gs.areas.hand().len();
+        while i > 0 {
+            i -= 1;
+            if self.gs.areas.hand()[i].facing == crate::card::Facing::Back {
+                self.gs.areas.remove(AreaId::Hand, i);
+            }
+        }
+        if had_highlights
+            || self
+                .gs
+                .areas
+                .hand()
+                .iter()
+                .any(|c| c.ability.forced_selection)
+        {
+            self.refresh_highlights(&was_forced);
+        }
+        self.trace = crate::trace::ScoreTrace {
+            enabled: self.trace.enabled,
+            ..Default::default()
+        };
+        self.load_card_passes();
+    }
+
     /// `set {shop: true}` (set.lua:170-189): `G.shop:remove()` takes the shop's cards (their
     /// `used_jokers` marks go with them), `current_round.used_packs` is cleared, and
     /// `G:update_shop()` builds a new shop as on arrival: new jokers, the ante's voucher if it

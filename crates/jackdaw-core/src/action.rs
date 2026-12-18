@@ -406,6 +406,274 @@ impl Game {
             )
     }
 
+    #[inline]
+    fn can_score_play_only(&self) -> bool {
+        self.gs.areas.play().is_empty()
+            && self.rt.queue.is_empty()
+            && self.rt.highlighted.is_empty()
+            && self.gs.modifiers.is_empty()
+            && self.gs.tags.is_empty()
+            && !self.trace.enabled
+            && !self.playing_cards().any(|c| c.ability.forced_selection)
+            && !matches!(
+                self.active_boss_name(),
+                "The Hook" | "Crimson Heart" | "The Tooth"
+            )
+    }
+
+    /// Zero-clone read-only play scoring when no jokers, consumables, active boss blind,
+    /// modifiers, Plasma Deck, or non-debuffed Lucky cards are present. Returns `None` if the
+    /// caller should clone into a scratch `Game` and call [`Game::score_play_only`].
+    pub fn score_play_readonly_direct(
+        &self,
+        cards: &[usize],
+    ) -> Option<Result<crate::state::LastScore, StepError>> {
+        if !self.can_score_play_only() {
+            return None;
+        }
+        if let Err(e) = self.require(LuaState::SelectingHand) {
+            return Some(Err(e));
+        }
+        if self.gs.current_round.hands_left <= 0.0 {
+            return Some(Err(StepError::Illegal("no hands left".into())));
+        }
+        let (pos, n) = match self.select_positions(cards) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        self.score_play_readonly(&pos[..n]).map(Ok)
+    }
+
+    /// Fast-path [`Game::score_play_with_undo`] using a precomputed [`crate::scoring::ScorePlan`]
+    /// and already-sorted distinct in-bounds hand positions `sorted_pos` (`1..=5`, no forced
+    /// selection on `self`). Leaves `self` bit-for-bit unchanged; returns `None` when a mutating
+    /// joker/Lucky card/boss requires cloning into a scratch `Game`.
+    pub fn score_play_with_plan(
+        &mut self,
+        plan: &crate::scoring::ScorePlan,
+        sorted_pos: &[usize],
+    ) -> Option<Result<crate::state::LastScore, StepError>> {
+        if !plan.can_score_only {
+            return None;
+        }
+        if self.rt.state != LuaState::SelectingHand {
+            return Some(illegal(format!(
+                "SelectingHand only (now {:?})",
+                self.rt.state
+            )));
+        }
+        if self.gs.current_round.hands_left <= 0.0 {
+            return Some(illegal("no hands left"));
+        }
+        if plan.readonly_base {
+            if let Some(score) = self.score_play_readonly_unchecked(sorted_pos) {
+                return Some(Ok(score));
+            }
+            return None;
+        }
+        if !plan.can_undo_base {
+            return None;
+        }
+        let hand = self.gs.areas.hand();
+        for &pos in sorted_pos {
+            let c = &hand[pos];
+            if !c.debuff && c.effect() == Some("Lucky Card") {
+                return None;
+            }
+        }
+        let old_hands_left = self.gs.current_round.hands_left;
+        let old_triggered = self.gs.blind.as_ref().map(|b| b.triggered);
+        let old_dollar_buf = self.rt.dollar_buffer;
+        let old_state = (self.rt.state, self.rt.state_complete);
+        let saved_hand = self.gs.areas.save_hand_list();
+
+        if let Some(b) = self.gs.blind.as_mut() {
+            b.triggered = false;
+        }
+        self.clear_forced_selection();
+        self.rt.state = LuaState::HandPlayed;
+        self.rt.state_complete = true;
+        self.gs.current_round.hands_left += -1.0;
+        self.gs
+            .areas
+            .play_from_hand_positions_score_only(sorted_pos);
+        let res = match self.evaluate_play_score_only_plan(plan, true) {
+            Some(score) => match self.rt.unported.take() {
+                Some(what) => Err(StepError::Unported(what)),
+                None => Ok(score),
+            },
+            None => Err(StepError::Illegal("a play recorded no last_score".into())),
+        };
+
+        self.gs.areas.restore_hand_from_play(saved_hand);
+        self.gs.current_round.hands_left = old_hands_left;
+        if let (Some(b), Some(tr)) = (self.gs.blind.as_mut(), old_triggered) {
+            b.triggered = tr;
+        }
+        self.rt.dollar_buffer = old_dollar_buf;
+        self.rt.state = old_state.0;
+        self.rt.state_complete = old_state.1;
+        Some(res)
+    }
+
+    /// Score a `PlayHand(cards)` in place and undo every temporary write, leaving `self`
+    /// bit-for-bit unchanged (zero `Game::clone_from`, zero heap allocations). Returns `None` if
+    /// the state holds a mutating scoring joker, Lucky card, active Eye/Mouth/Arm/Ox/Hook/Heart/
+    /// Tooth boss, or pending tally update, in which case the caller should clone into a scratch
+    /// `Game` and call [`Game::score_play_only`].
+    pub fn score_play_with_undo(
+        &mut self,
+        cards: &[usize],
+    ) -> Option<Result<crate::state::LastScore, StepError>> {
+        if !self.can_score_play_only() {
+            return None;
+        }
+        if let Err(e) = self.require(LuaState::SelectingHand) {
+            return Some(Err(e));
+        }
+        if self.gs.current_round.hands_left <= 0.0 {
+            return Some(Err(StepError::Illegal("no hands left".into())));
+        }
+        let (pos, n) = match self.select_positions(cards) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(score) = self.score_play_readonly(&pos[..n]) {
+            return Some(Ok(score));
+        }
+        if !self.can_score_with_undo(&pos[..n]) {
+            return None;
+        }
+        // Save the tiny set of fields touched during non-mutating scoring.
+        let old_hands_left = self.gs.current_round.hands_left;
+        let old_triggered = self.gs.blind.as_ref().map(|b| b.triggered);
+        let old_dollar_buf = self.rt.dollar_buffer;
+        let old_state = (self.rt.state, self.rt.state_complete);
+        let saved_hand = self.gs.areas.save_hand_list();
+
+        if let Some(b) = self.gs.blind.as_mut() {
+            b.triggered = false;
+        }
+        self.clear_forced_selection();
+        self.rt.state = LuaState::HandPlayed;
+        self.rt.state_complete = true;
+        self.gs.current_round.hands_left += -1.0;
+        self.gs.areas.play_from_hand_positions_score_only(&pos[..n]);
+        let res = match self.evaluate_play_score_only(true) {
+            Some(score) => match self.rt.unported.take() {
+                Some(what) => Err(StepError::Unported(what)),
+                None => Ok(score),
+            },
+            None => Err(StepError::Illegal("a play recorded no last_score".into())),
+        };
+
+        // Restore `self` to its exact pre-call state.
+        self.gs.areas.restore_hand_from_play(saved_hand);
+        self.gs.current_round.hands_left = old_hands_left;
+        if let (Some(b), Some(tr)) = (self.gs.blind.as_mut(), old_triggered) {
+            b.triggered = tr;
+        }
+        self.rt.dollar_buffer = old_dollar_buf;
+        self.rt.state = old_state.0;
+        self.rt.state_complete = old_state.1;
+        Some(res)
+    }
+
+    /// Mutable [`Game::score_play_only`] using a precomputed [`crate::scoring::ScorePlan`] and
+    /// validated ascending `sorted_pos` (`1..=5`, no forced selection).
+    pub fn score_play_only_with_plan(
+        &mut self,
+        plan: &crate::scoring::ScorePlan,
+        sorted_pos: &[usize],
+    ) -> Result<crate::state::LastScore, StepError> {
+        if plan.can_score_only {
+            self.require(LuaState::SelectingHand)?;
+            if self.gs.current_round.hands_left <= 0.0 {
+                return illegal("no hands left");
+            }
+            if plan.readonly_base
+                && let Some(score) = self.score_play_readonly_unchecked(sorted_pos)
+            {
+                self.gs.sim.last_score = Some(score);
+                return Ok(score);
+            }
+            if let Some(b) = self.gs.blind.as_mut() {
+                b.triggered = false;
+            }
+            self.clear_forced_selection();
+            self.rt.state = LuaState::HandPlayed;
+            self.rt.state_complete = true;
+            self.gs.current_round.hands_left += -1.0;
+            self.gs
+                .areas
+                .play_from_hand_positions_score_only(sorted_pos);
+            if plan.has_update_cards {
+                self.update_cards();
+            }
+            let score = self
+                .evaluate_play_score_only_plan(plan, false)
+                .ok_or_else(|| StepError::Illegal("a play recorded no last_score".into()))?;
+            if let Some(what) = self.rt.unported.take() {
+                return unported(what);
+            }
+            return Ok(score);
+        }
+        self.score_play_only(sorted_pos)
+    }
+
+    /// Restore `Hand`, `Deck`, and `home` from `base` (sharing the same card arena) without
+    /// cloning the full `GameState`. Used by discard rollouts between simulated draws.
+    pub fn restore_hand_deck_from(&mut self, base: &Game) {
+        self.gs.areas.restore_hand_deck_from(&base.gs.areas);
+        self.rt.highlighted.clear();
+        self.rt.highlighted.extend_from_slice(&base.rt.highlighted);
+    }
+
+    /// Score a `PlayHand(cards)` action without running post-scoring discard, deck draw, hand
+    /// sort, card destruction, or end-of-round cleanup. Bit-for-bit identical `LastScore` (and
+    /// `StepError`) to `step_in_place(&Action::PlayHand(cards.to_vec()))` followed by reading
+    /// `self.gs.sim.last_score`.
+    ///
+    /// Leaves `self` mid-play; callers must drop or `clone_from` over `self` afterwards.
+    pub fn score_play_only(
+        &mut self,
+        cards: &[usize],
+    ) -> Result<crate::state::LastScore, StepError> {
+        self.require(LuaState::SelectingHand)?;
+        if self.gs.current_round.hands_left <= 0.0 {
+            return illegal("no hands left");
+        }
+        let (pos, n) = self.select_positions(cards)?;
+        if self.can_score_play_only() {
+            if let Some(score) = self.score_play_readonly(&pos[..n]) {
+                self.gs.sim.last_score = Some(score);
+                return Ok(score);
+            }
+            if let Some(b) = self.gs.blind.as_mut() {
+                b.triggered = false;
+            }
+            self.clear_forced_selection();
+            self.set_state(LuaState::HandPlayed, true);
+            self.gs.current_round.hands_left += -1.0;
+            self.gs.areas.play_from_hand_positions_score_only(&pos[..n]);
+            if self.has_update_cards() {
+                self.update_cards();
+            }
+            let score = self
+                .evaluate_play_score_only(false)
+                .ok_or_else(|| StepError::Illegal("a play recorded no last_score".into()))?;
+            if let Some(what) = self.rt.unported.take() {
+                return unported(what);
+            }
+            return Ok(score);
+        }
+        self.step_in_place(&Action::PlayHand(cards.to_vec()))?;
+        self.gs
+            .sim
+            .last_score
+            .ok_or_else(|| StepError::Illegal("a play recorded no last_score".into()))
+    }
+
     fn can_fast_discard(&self, sorted_pos: &[usize]) -> bool {
         if !self.gs.areas.play().is_empty()
             || self.gs.areas.discard().len() + sorted_pos.len() > 500

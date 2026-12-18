@@ -602,7 +602,7 @@ impl Game {
     }
 
     /// `ability.forced_selection = nil` on every playing card (state_events.lua:384, 459).
-    fn clear_forced_selection(&mut self) {
+    pub(crate) fn clear_forced_selection(&mut self) {
         self.gs.areas.clear_forced_selection();
     }
 

@@ -451,7 +451,7 @@ const LIST_INLINE: usize = 8;
 /// Pack, and small Discard with zero heap allocations) and copy-on-write `Arc<Vec<u32>>` with
 /// a logical length for larger areas (Deck, big Discard) so `Clone` and popping from the top
 /// of `Deck` allocate nothing.
-enum AreaList {
+pub(crate) enum AreaList {
     Inline { len: u8, buf: [u32; LIST_INLINE] },
     Shared { buf: Arc<Vec<u32>>, len: usize },
 }
@@ -1560,6 +1560,58 @@ impl Areas {
         Ok(())
     }
 
+    /// Lightweight `set_hand_from_deck` for temporary scoring boards (`Game::debug_set_hand_for_scoring`):
+    /// updates `Hand`, `Deck`, and `home` without materializing the shared `cards` arena or
+    /// mutating `facing`/`wheel_flipped`/`view_epoch` (none of which affect play scoring).
+    pub(crate) fn set_hand_from_deck_for_scoring(
+        &mut self,
+        sort_ids: &[u32],
+    ) -> Result<(), String> {
+        const MARKED: u8 = u8::MAX;
+        let hand_id = AreaId::Hand as u8;
+        let deck_id = AreaId::Deck as u8;
+
+        for (k, &id) in sort_ids.iter().enumerate() {
+            let slot = self.by_sort.get(id as usize).copied().unwrap_or(NO_SLOT);
+            if slot == NO_SLOT {
+                return Err(format!("card {id} is not in the hand or deck"));
+            }
+            let h = self.home[slot as usize];
+            if h != hand_id && h != deck_id {
+                return Err(format!("card {id} is not in the hand or deck"));
+            }
+            if sort_ids[..k].contains(&id) {
+                return Err(format!("card {id} listed twice"));
+            }
+        }
+
+        let mut old_hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
+        let mut old_deck = std::mem::take(&mut self.lists[AreaId::Deck as usize]);
+
+        for &id in sort_ids {
+            let slot = self.by_sort[id as usize] as usize;
+            self.home[slot] = MARKED;
+        }
+        old_deck.retain(|&s| self.home[s as usize] != MARKED);
+        for &s in old_hand.as_slice() {
+            if self.home[s as usize] != MARKED {
+                self.home[s as usize] = deck_id;
+                old_deck.push(s);
+            }
+        }
+
+        old_hand.clear();
+        for &id in sort_ids {
+            let slot = self.by_sort[id as usize] as usize;
+            self.home[slot] = hand_id;
+            old_hand.push(slot as u32);
+        }
+
+        self.lists[AreaId::Hand as usize] = old_hand;
+        self.lists[AreaId::Deck as usize] = old_deck;
+        Ok(())
+    }
+
     /// Keep the cards of area `id` for which `keep` holds, in order; take the others out.
     pub fn retain(&mut self, id: AreaId, mut keep: impl FnMut(&Card) -> bool) {
         let mut list = std::mem::take(&mut self.lists[id as usize]);
@@ -1692,6 +1744,72 @@ impl Areas {
         }
         self.lists[AreaId::Hand as usize] = hand;
         self.lists[AreaId::Play as usize] = play;
+    }
+
+    /// Move cards at strictly ascending hand positions `sorted_pos` from `Hand` to `Play`
+    /// without mutating card structs (`times_played`, `played_this_ante`, `facing`), keeping
+    /// the CoW overlay untouched (`ov_mask == 0`) for score-only evaluation.
+    pub(crate) fn play_from_hand_positions_score_only(&mut self, sorted_pos: &[usize]) {
+        let mut hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
+        let mut play = std::mem::take(&mut self.lists[AreaId::Play as usize]);
+        let mut take_mask = 0u64;
+        for &pos in sorted_pos {
+            let slot = hand.as_slice()[pos];
+            self.home[slot as usize] = AreaId::Play as u8;
+            play.push(slot);
+            if pos < 64 {
+                take_mask |= 1u64 << pos;
+            }
+        }
+        if hand.len() <= 64 {
+            let mut idx = 0usize;
+            hand.retain(|_| {
+                let keep = (take_mask & (1u64 << idx)) == 0;
+                idx += 1;
+                keep
+            });
+        } else {
+            let mut cur = 0usize;
+            let mut pi = 0usize;
+            hand.retain(|_| {
+                let drop = pi < sorted_pos.len() && sorted_pos[pi] == cur;
+                if drop {
+                    pi += 1;
+                }
+                cur += 1;
+                !drop
+            });
+        }
+        self.lists[AreaId::Hand as usize] = hand;
+        self.lists[AreaId::Play as usize] = play;
+    }
+
+    /// Snapshot of `Hand` slots (`<= 8` inline, 0 allocs) before `play_from_hand_positions_score_only`,
+    /// paired with [`Areas::restore_hand_from_play`].
+    #[inline]
+    pub(crate) fn save_hand_list(&self) -> AreaList {
+        self.lists[AreaId::Hand as usize].clone()
+    }
+
+    /// Undo [`Areas::play_from_hand_positions_score_only`]: returns all slots in `Play` back to
+    /// `home = Hand`, clears `Play`, and restores the saved `Hand` list.
+    #[inline]
+    pub(crate) fn restore_hand_from_play(&mut self, saved_hand: AreaList) {
+        let play = &mut self.lists[AreaId::Play as usize];
+        for &slot in play.as_slice() {
+            self.home[slot as usize] = AreaId::Hand as u8;
+        }
+        play.clear();
+        self.lists[AreaId::Hand as usize] = saved_hand;
+    }
+
+    /// Restore `Hand`, `Deck`, and `home` from another `Areas` sharing the same card arena
+    /// (`DiscardBatchScorer`: ~120 B instead of cloning the full 3 KB `Game`).
+    #[inline]
+    pub(crate) fn restore_hand_deck_from(&mut self, src: &Areas) {
+        self.lists[AreaId::Hand as usize].clone_from(&src.lists[AreaId::Hand as usize]);
+        self.lists[AreaId::Deck as usize].clone_from(&src.lists[AreaId::Deck as usize]);
+        self.home.clone_from(&src.home);
     }
 
     /// Move every card currently in `Play` to `Discard` in bulk (when none shattered/destroyed).

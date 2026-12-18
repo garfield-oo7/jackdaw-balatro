@@ -26,7 +26,7 @@ use jackdaw_data::{BlindId, CenterId, CenterSet};
 
 use crate::area::AreaId;
 use crate::game::Game;
-use crate::hand_eval::{HandType, PokerHands};
+use crate::hand_eval::HandType;
 use crate::scoring::Effect;
 
 /// The context flag `calculate_joker` branches on, in Lua's branch order.
@@ -71,7 +71,7 @@ pub struct Ctx<'a> {
     pub full_hand: &'a [u32],
     pub scoring_hand: &'a [u32],
     pub scoring_name: Option<HandType>,
-    pub poker_hands: Option<&'a PokerHands>,
+    pub poker_hands_mask: u16,
     pub other_card: Option<u32>,
     pub other_joker: Option<u32>,
     pub destroying_card: Option<u32>,
@@ -108,7 +108,7 @@ impl<'a> Ctx<'a> {
             full_hand: &[],
             scoring_hand: &[],
             scoring_name: None,
-            poker_hands: None,
+            poker_hands_mask: 0,
             other_card: None,
             other_joker: None,
             destroying_card: None,
@@ -128,8 +128,9 @@ impl<'a> Ctx<'a> {
     }
 
     /// `next(context.poker_hands[hand])`.
+    #[inline]
     pub fn has_hand(&self, hand: HandType) -> bool {
-        self.poker_hands.is_some_and(|p| p.contains(hand))
+        (self.poker_hands_mask & (1u16 << hand.index())) != 0
     }
 
     /// `context.blueprint_card or self`.
@@ -176,19 +177,25 @@ pub(crate) const HOOK_AFTER: u16 = 1 << 9;
 pub(crate) const HOOK_DISCARD: u16 = 1 << 10;
 /// Set for jokers that query `ctx.has_hand` (either in their own handler or via `config.type`).
 pub(crate) const HOOK_USES_HANDS: u16 = 1 << 11;
-const HOOK_ALL: u16 = (1 << 12) - 1;
+/// Set for jokers that may mutate `GameState`, `Card`, `Rng`, or `Runtime` buffers during
+/// `evaluate_play_score_only` (`Before`, `Repetition`, `Individual`, `JokerMain`, `OtherJoker`,
+/// `DebuffedHand`). Used by `Game::score_play_with_undo` to guarantee zero state leakage.
+pub(crate) const HOOK_MUTATES_SCORE: u16 = 1 << 12;
+const HOOK_ALL: u16 = (1 << 13) - 1;
 
 /// Scoring and discard hooks for a joker center key. Any joker not listed only reacts outside
 /// scoring/discards or during `JokerMain` (which always runs).
 fn score_hooks_for(key: &str) -> u16 {
     match key {
         "j_blueprint" | "j_brainstorm" => HOOK_ALL,
-        // Kind::Before
+        // Kind::Before (all mutate state during scoring)
         "j_ride_the_bus" | "j_space" | "j_square" | "j_obelisk" | "j_midas_mask" | "j_vampire"
-        | "j_dna" | "j_todo_list" => HOOK_BEFORE,
-        "j_runner" | "j_trousers" => HOOK_BEFORE | HOOK_USES_HANDS,
-        "j_superposition" | "j_seance" => HOOK_USES_HANDS,
-        "j_green_joker" => HOOK_BEFORE | HOOK_DISCARD,
+        | "j_dna" | "j_todo_list" => HOOK_BEFORE | HOOK_MUTATES_SCORE,
+        "j_runner" | "j_trousers" => HOOK_BEFORE | HOOK_USES_HANDS | HOOK_MUTATES_SCORE,
+        "j_superposition" | "j_seance" => HOOK_USES_HANDS | HOOK_MUTATES_SCORE,
+        "j_green_joker" => HOOK_BEFORE | HOOK_DISCARD | HOOK_MUTATES_SCORE,
+        // Kind::JokerMain mutators (RNG, consumable creation, card_mut)
+        "j_loyalty_card" | "j_misprint" | "j_vagabond" => HOOK_MUTATES_SCORE,
         // Kind::PreDiscard / Kind::Discard
         "j_burnt" | "j_faceless" | "j_mail" | "j_trading" | "j_castle" | "j_hit_the_road"
         | "j_ramen" | "j_yorick" => HOOK_DISCARD,
@@ -197,22 +204,26 @@ fn score_hooks_for(key: &str) -> u16 {
         "j_selzer" => HOOK_REP_PLAY | HOOK_AFTER,
         // Kind::Repetition (Hand)
         "j_mime" => HOOK_REP_HAND,
-        // Kind::Individual (Play)
+        // Kind::Individual (Play) — non-mutating
         "j_greedy_joker" | "j_lusty_joker" | "j_wrathful_joker" | "j_gluttenous_joker"
-        | "j_8_ball" | "j_fibonacci" | "j_scary_face" | "j_even_steven" | "j_odd_todd"
-        | "j_scholar" | "j_business" | "j_hiker" | "j_photograph" | "j_lucky_cat" | "j_ancient"
-        | "j_walkie_talkie" | "j_smiley" | "j_ticket" | "j_rough_gem" | "j_bloodstone"
-        | "j_arrowhead" | "j_onyx_agate" | "j_idol" | "j_triboulet" | "j_wee" => HOOK_IND_PLAY,
-        // Kind::Individual (Hand)
-        "j_shoot_the_moon" | "j_baron" | "j_reserved_parking" | "j_raised_fist" => HOOK_IND_HAND,
+        | "j_fibonacci" | "j_scary_face" | "j_even_steven" | "j_odd_todd" | "j_scholar"
+        | "j_photograph" | "j_ancient" | "j_walkie_talkie" | "j_smiley" | "j_arrowhead"
+        | "j_onyx_agate" | "j_idol" | "j_triboulet" => HOOK_IND_PLAY,
+        // Kind::Individual (Play) — mutating (card_mut / rng / buffer_dollars / consumeable_buffer)
+        "j_8_ball" | "j_business" | "j_hiker" | "j_lucky_cat" | "j_ticket" | "j_rough_gem"
+        | "j_bloodstone" | "j_wee" => HOOK_IND_PLAY | HOOK_MUTATES_SCORE,
+        // Kind::Individual (Hand) — non-mutating
+        "j_shoot_the_moon" | "j_baron" | "j_raised_fist" => HOOK_IND_HAND,
+        // Kind::Individual (Hand) — mutating
+        "j_reserved_parking" => HOOK_IND_HAND | HOOK_MUTATES_SCORE,
         // Kind::OtherJoker
         "j_baseball" => HOOK_OTHER_JOKER,
         // Kind::DestroyingCard
         "j_sixth_sense" => HOOK_DESTROYING,
         // Kind::RemovePlayingCards
         "j_glass" | "j_caino" => HOOK_REMOVE_CARDS,
-        // Kind::DebuffedHand
-        "j_matador" => HOOK_DEBUFFED,
+        // Kind::DebuffedHand (pay_during mutates dollar_buffer / queue)
+        "j_matador" => HOOK_DEBUFFED | HOOK_MUTATES_SCORE,
         // Kind::After
         "j_ice_cream" => HOOK_AFTER,
         _ => 0,
@@ -224,6 +235,9 @@ static DISPATCH: std::sync::LazyLock<Vec<(Dispatch, u16)>> = std::sync::LazyLock
     jackdaw_data::CENTERS
         .iter()
         .map(|c| {
+            if c.set != CenterSet::Joker {
+                return (Dispatch::Passive, 0);
+            }
             let uses_hands = if c
                 .config("type")
                 .and_then(|v| v.as_str())
@@ -236,7 +250,9 @@ static DISPATCH: std::sync::LazyLock<Vec<(Dispatch, u16)>> = std::sync::LazyLock
             match c.key {
                 "j_blueprint" => (Dispatch::Blueprint, HOOK_ALL),
                 "j_brainstorm" => (Dispatch::Brainstorm, HOOK_ALL),
-                key if PASSIVE.contains(&key) => (Dispatch::Passive, uses_hands),
+                key if PASSIVE.contains(&key) => {
+                    (Dispatch::Passive, score_hooks_for(key) | uses_hands)
+                }
                 key => match lookup(key) {
                     Some(f) => (Dispatch::Calc(f), score_hooks_for(key) | uses_hands),
                     None => (Dispatch::Unported, HOOK_ALL),
@@ -559,6 +575,11 @@ mod tests {
             "j_hit_the_road",
             "j_ramen",
             "j_yorick",
+            "j_loyalty_card",
+            "j_misprint",
+            "j_vagabond",
+            "j_superposition",
+            "j_seance",
         ];
         for &key in HOOKED_KEYS {
             let c = jackdaw_data::center_by_key(key)
@@ -568,28 +589,31 @@ mod tests {
         }
         // Every non-zero scoring/discard hook entry in DISPATCH for ported jokers must be in
         // HOOKED_KEYS (excluding HOOK_USES_HANDS which is derived from `config.type` too).
+        // Non-joker centers must always report zero hooks so held consumables never disable fast paths.
         for (i, c) in jackdaw_data::CENTERS.iter().enumerate() {
-            if c.set == CenterSet::Joker {
-                let id = CenterId(i as u16);
-                let h = center_score_hooks(id);
-                if (h & !HOOK_USES_HANDS) != 0 {
-                    assert!(
-                        HOOKED_KEYS.contains(&c.key),
-                        "hooked joker {} missing from HOOKED_KEYS",
-                        c.key
-                    );
-                }
-                if c.config("type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| HandType::from_name(s).is_some())
-                {
-                    assert_ne!(
-                        h & HOOK_USES_HANDS,
-                        0,
-                        "hand-typed joker {} missing HOOK_USES_HANDS",
-                        c.key
-                    );
-                }
+            let id = CenterId(i as u16);
+            let h = center_score_hooks(id);
+            if c.set != CenterSet::Joker {
+                assert_eq!(h, 0, "non-joker center {} has non-zero hooks {h:#x}", c.key);
+                continue;
+            }
+            if (h & !HOOK_USES_HANDS) != 0 {
+                assert!(
+                    HOOKED_KEYS.contains(&c.key),
+                    "hooked joker {} missing from HOOKED_KEYS",
+                    c.key
+                );
+            }
+            if c.config("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| HandType::from_name(s).is_some())
+            {
+                assert_ne!(
+                    h & HOOK_USES_HANDS,
+                    0,
+                    "hand-typed joker {} missing HOOK_USES_HANDS",
+                    c.key
+                );
             }
         }
         for key in [
