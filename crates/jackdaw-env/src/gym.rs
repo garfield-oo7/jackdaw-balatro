@@ -423,7 +423,15 @@ impl ActionTable {
                     match words {
                         None => out.extend(sels.iter().map(|&s| make(s))),
                         Some((a, b)) => {
-                            out.extend(set_bits(&self.bits[a..b]).map(|i| make(sels[i])));
+                            for (w, &word) in self.bits[a..b].iter().enumerate() {
+                                let mut bits = word;
+                                let base = w * 64;
+                                while bits != 0 {
+                                    let i = base + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    out.push(make(sels[i]));
+                                }
+                            }
                         }
                     }
                 }

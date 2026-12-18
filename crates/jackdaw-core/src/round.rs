@@ -242,10 +242,7 @@ impl Game {
         if self.gs.round_resets.temp_reroll_cost.take().is_some() {
             self.calculate_reroll_cost(true);
         }
-        self.reset_idol_card();
-        self.reset_mail_rank();
-        self.reset_ancient_card();
-        self.reset_castle_card();
+        self.reset_round_picks(false);
         for a in AreaId::PLAYING {
             self.gs.areas.get_mut(a).for_each(|c| {
                 c.ability.discarded = false;
@@ -254,33 +251,8 @@ impl Game {
         }
     }
 
-    /// A per-round pick (`pseudorandom_element` with `pseudoseed(key .. ante)`) among the
-    /// playing cards that aren't Stone Cards, drawn only when there is one.
-    fn non_stone_pick(&mut self, key: &str) -> Option<crate::card::Base> {
-        // Marble's pending stones are Stone Cards: the areas hold every other playing card.
-        // The candidates' sort ids as a bitmap (sort ids stay below the next one to hand out).
-        let words = (self.gs.sim.next_sort_id as usize).div_ceil(64).max(1);
-        let mut inline = [0u64; 32];
-        let mut spill: Vec<u64> = Vec::new();
-        let bits: &mut [u64] = if words <= inline.len() {
-            &mut inline[..words]
-        } else {
-            spill.resize(words, 0);
-            &mut spill
-        };
-        let mut n = 0;
-        for c in self.playing_cards() {
-            if !c.is_stone() {
-                let id = c.sort_id as usize;
-                bits[id / 64] |= 1 << (id % 64);
-                n += 1;
-            }
-        }
-        if n == 0 {
-            return None;
-        }
-        // `pseudorandom_element` sorts cards by sort id: the pick is the r-th smallest.
-        let mut r = crate::rng::element_index(n, self.ante_seed(key)) as u32;
+    /// Pick the `r`-th set bit's playing-card base from a precomputed sort-id bitmap.
+    fn pick_from_bitmap(&self, bits: &[u64], mut r: u32) -> crate::card::Base {
         let mut pick = 0;
         for (w, &word) in bits.iter().enumerate() {
             let ones = word.count_ones();
@@ -294,36 +266,62 @@ impl Game {
             }
             r -= ones;
         }
-        Some(
-            self.gs
-                .areas
-                .card(pick)
-                .and_then(|c| c.base)
-                .expect("playing card"),
-        )
+        self.gs
+            .areas
+            .card(pick)
+            .and_then(|c| c.base)
+            .expect("playing card")
+    }
+
+    /// Run `reset_idol_card`, `reset_mail_rank`, `reset_ancient_card`, and `reset_castle_card`
+    /// in exact RNG order while building the non-stone sort-id bitmap only once.
+    pub(crate) fn reset_round_picks(&mut self, clear_ancient: bool) {
+        use crate::card::{Rank, Suit};
+        let words = (self.gs.sim.next_sort_id as usize).div_ceil(64).max(1);
+        let mut inline = [0u64; 4];
+        let mut spill: Vec<u64> = Vec::new();
+        let bits: &mut [u64] = if words <= inline.len() {
+            &mut inline[..words]
+        } else {
+            spill.resize(words, 0);
+            &mut spill
+        };
+        let mut n = 0usize;
+        for c in self.playing_cards() {
+            if !c.is_stone() {
+                let id = c.sort_id as usize;
+                bits[id / 64] |= 1 << (id % 64);
+                n += 1;
+            }
+        }
+        self.gs.current_round.idol_card = (Suit::Spades, Rank::Ace);
+        if n > 0 {
+            let r = crate::rng::element_index(n, self.ante_seed("idol")) as u32;
+            let base = self.pick_from_bitmap(bits, r);
+            self.gs.current_round.idol_card = (base.suit, base.value);
+        }
+        self.gs.current_round.mail_card = Rank::Ace;
+        if n > 0 {
+            let r = crate::rng::element_index(n, self.ante_seed("mail")) as u32;
+            let base = self.pick_from_bitmap(bits, r);
+            self.gs.current_round.mail_card = base.value;
+        }
+        if clear_ancient {
+            self.gs.current_round.ancient_card = None;
+        }
+        self.reset_ancient_card();
+        self.gs.current_round.castle_card = Suit::Spades;
+        if n > 0 {
+            let r = crate::rng::element_index(n, self.ante_seed("cas")) as u32;
+            let base = self.pick_from_bitmap(bits, r);
+            self.gs.current_round.castle_card = base.suit;
+        }
     }
 
     /// `pseudoseed(key .. ante)`.
     fn ante_seed(&mut self, key: &str) -> f64 {
         let k = crate::rng::Key::new(key).n(self.gs.round_resets.ante);
         self.gs.rng.seed(&k)
-    }
-
-    /// `reset_idol_card()` (common_events.lua:2271-2286).
-    pub(crate) fn reset_idol_card(&mut self) {
-        use crate::card::{Rank, Suit};
-        self.gs.current_round.idol_card = (Suit::Spades, Rank::Ace);
-        if let Some(base) = self.non_stone_pick("idol") {
-            self.gs.current_round.idol_card = (base.suit, base.value);
-        }
-    }
-
-    /// `reset_mail_rank()` (common_events.lua:2288-2301).
-    pub(crate) fn reset_mail_rank(&mut self) {
-        self.gs.current_round.mail_card = crate::card::Rank::Ace;
-        if let Some(base) = self.non_stone_pick("mail") {
-            self.gs.current_round.mail_card = base.value;
-        }
     }
 
     /// `reset_ancient_card()` (common_events.lua:2303-2310).
@@ -340,14 +338,6 @@ impl Game {
         }
         let seed = self.ante_seed("anc");
         self.gs.current_round.ancient_card = Some(suits[crate::rng::element_index(n, seed)]);
-    }
-
-    /// `reset_castle_card()` (common_events.lua:2312-2324).
-    pub(crate) fn reset_castle_card(&mut self) {
-        self.gs.current_round.castle_card = crate::card::Suit::Spades;
-        if let Some(base) = self.non_stone_pick("cas") {
-            self.gs.current_round.castle_card = base.suit;
-        }
     }
 
     /// `G.FUNCS.evaluate_round()` (state_events.lua:1135-1208): the cash-out total. With

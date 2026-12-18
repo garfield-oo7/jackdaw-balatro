@@ -201,9 +201,10 @@ impl Game {
     /// callers that drop the run then, like the envs' hot paths.
     pub fn step_in_place(&mut self, action: &Action) -> Result<(), StepError> {
         self.trace.clear();
-        self.apply(action)?;
-        self.settle();
-        if self.poll_hand_size() {
+        if !self.apply(action)? {
+            self.settle();
+        }
+        if !self.gs.modifiers.is_empty() && self.poll_hand_size() {
             self.settle();
         }
         self.settle_juice();
@@ -216,9 +217,10 @@ impl Game {
     pub fn step(&mut self, action: &Action) -> Result<(), StepError> {
         let mut next = self.clone();
         next.trace.clear();
-        next.apply(action)?;
-        next.settle();
-        if next.poll_hand_size() {
+        if !next.apply(action)? {
+            next.settle();
+        }
+        if !next.gs.modifiers.is_empty() && next.poll_hand_size() {
             next.settle();
         }
         next.settle_juice();
@@ -310,31 +312,26 @@ impl Game {
     }
 
     /// The hand's sort ids for a play or discard selection (BalatroBot highlights them).
-    fn select(&mut self, cards: &[usize]) -> Result<Vec<u32>, StepError> {
-        let hand = self.gs.areas.ids(AreaId::Hand);
+    fn select(&mut self, cards: &[usize]) -> Result<crate::area::Ids, StepError> {
+        let hand = self.gs.areas.hand();
         if cards.is_empty() {
             return illegal("select at least one card");
         }
         if cards.len() > HAND_HIGHLIGHT_LIMIT {
             return illegal("select at most five cards");
         }
-        let mut ids = Vec::with_capacity(cards.len());
+        let mut ids = crate::area::Ids::from_slice(&[]);
         for &i in cards {
-            let Some(&id) = hand.get(i) else {
+            let Some(c) = hand.get(i) else {
                 return illegal(format!("hand index {i} out of range"));
             };
-            if ids.contains(&id) {
+            if ids.contains(&c.sort_id) {
                 return illegal(format!("hand index {i} selected twice"));
             }
-            ids.push(id);
+            ids.push(c.sort_id);
         }
         // Cerulean Bell's card can't be unselected.
-        if let Some(forced) = self
-            .gs
-            .areas
-            .hand()
-            .iter()
-            .find(|c| c.ability.forced_selection)
+        if let Some(forced) = hand.iter().find(|c| c.ability.forced_selection)
             && !ids.contains(&forced.sort_id)
         {
             return illegal("the forced card (Cerulean Bell) must be selected");
@@ -342,7 +339,114 @@ impl Game {
         Ok(ids)
     }
 
-    fn apply(&mut self, action: &Action) -> Result<(), StepError> {
+    /// Validate a play/discard selection and return the hand positions in ascending order.
+    fn select_positions(
+        &self,
+        cards: &[usize],
+    ) -> Result<([usize; HAND_HIGHLIGHT_LIMIT], usize), StepError> {
+        let hand = self.gs.areas.hand();
+        let n = cards.len();
+        if n == 0 {
+            return illegal("select at least one card");
+        }
+        if n > HAND_HIGHLIGHT_LIMIT {
+            return illegal("select at most five cards");
+        }
+        let hlen = hand.len();
+        let mut pos = [0usize; HAND_HIGHLIGHT_LIMIT];
+        for (k, &i) in cards.iter().enumerate() {
+            if i >= hlen {
+                return illegal(format!("hand index {i} out of range"));
+            }
+            if pos[..k].contains(&i) {
+                return illegal(format!("hand index {i} selected twice"));
+            }
+            pos[k] = i;
+        }
+        // Cerulean Bell's card can't be unselected.
+        if let Some(fi) = hand.iter().position(|c| c.ability.forced_selection)
+            && !pos[..n].contains(&fi)
+        {
+            return illegal("the forced card (Cerulean Bell) must be selected");
+        }
+        // Sort the <= 5 positions ascending.
+        for i in 1..n {
+            let v = pos[i];
+            let mut j = i;
+            while j > 0 && v < pos[j - 1] {
+                pos[j] = pos[j - 1];
+                j -= 1;
+            }
+            pos[j] = v;
+        }
+        Ok((pos, n))
+    }
+
+    fn can_fast_play_hand(&self) -> bool {
+        self.gs.areas.play().is_empty()
+            && self.gs.areas.discard().len() + 5 <= 500
+            && self.rt.queue.is_empty()
+            && self.rt.highlighted.is_empty()
+            && self.gs.modifiers.is_empty()
+            && self.gs.tags.is_empty()
+            && self.gs.current_round.hands_played >= 0.0
+            && self.hand_limit() >= 1.0
+            && !matches!(
+                self.active_boss_name(),
+                "The Hook"
+                    | "Crimson Heart"
+                    | "The Fish"
+                    | "The Tooth"
+                    | "Cerulean Bell"
+                    | "The Wheel"
+                    | "The Mark"
+                    | "The House"
+                    | "The Serpent"
+            )
+    }
+
+    fn can_fast_discard(&self, sorted_pos: &[usize]) -> bool {
+        if !self.gs.areas.play().is_empty()
+            || self.gs.areas.discard().len() + sorted_pos.len() > 500
+            || !self.rt.queue.is_empty()
+            || !self.rt.highlighted.is_empty()
+            || !self.gs.modifiers.is_empty()
+            || !self.gs.tags.is_empty()
+            || self.gs.current_round.discards_used.is_nan()
+            || self.gs.current_round.discards_used < 0.0
+            || self.gs.current_round.hands_played.is_nan()
+            || self.gs.current_round.hands_played < 0.0
+            || self.hand_limit().is_nan()
+            || self.hand_limit() < 1.0
+        {
+            return false;
+        }
+        if self.gs.blind.as_ref().is_some_and(|b| {
+            !b.disabled
+                && !matches!(
+                    b.key,
+                    None | Some(jackdaw_data::blinds::BL_SMALL | jackdaw_data::blinds::BL_BIG)
+                )
+        }) {
+            return false;
+        }
+        for j in self.gs.areas.jokers() {
+            if (crate::joker::center_score_hooks(j.center) & crate::joker::HOOK_DISCARD) != 0 {
+                return false;
+            }
+        }
+        let hand = self.gs.areas.hand();
+        for &pos in sorted_pos {
+            let c = &hand[pos];
+            if c.seal == Some(crate::card::Seal::Purple) || c.base.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Apply `action`. Returns `Ok(true)` when the action already settled completely.
+    fn apply(&mut self, action: &Action) -> Result<bool, StepError> {
         match action {
             Action::SelectBlind => {
                 self.require(LuaState::BlindSelect)?;
@@ -353,8 +457,13 @@ impl Game {
                 if self.gs.current_round.hands_left <= 0.0 {
                     return illegal("no hands left");
                 }
+                if self.can_fast_play_hand() {
+                    let (pos, n) = self.select_positions(cards)?;
+                    return Ok(self.play_hand_fast(&pos[..n]));
+                }
                 let ids = self.select(cards)?;
-                self.rt.highlighted = ids;
+                self.rt.highlighted.clear();
+                self.rt.highlighted.extend_from_slice(&ids);
                 self.play_cards_from_highlighted();
             }
             Action::Discard(cards) => {
@@ -362,8 +471,13 @@ impl Game {
                 if self.gs.current_round.discards_left <= 0.0 {
                     return illegal("no discards left");
                 }
+                let (pos, n) = self.select_positions(cards)?;
+                if self.can_fast_discard(&pos[..n]) {
+                    return Ok(self.discard_fast(&pos[..n]));
+                }
                 let ids = self.select(cards)?;
-                self.rt.highlighted = ids;
+                self.rt.highlighted.clear();
+                self.rt.highlighted.extend_from_slice(&ids);
                 self.parse_highlighted();
                 self.discard_cards_from_highlighted(false);
             }
@@ -558,6 +672,118 @@ impl Game {
                 self.use_consumable_card(id, AreaId::Consumables);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canon;
+    use crate::run::RunSpec;
+
+    #[test]
+    fn fast_play_and_discard_match_queued_path_and_edited_boss_snapshot() {
+        let spec = RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "FASTPATH1".into(),
+            challenge: None,
+        };
+        let mut g = Game::new_run(&spec).unwrap();
+        g.step(&Action::SelectBlind).unwrap();
+        assert!(g.can_fast_play_hand());
+        assert!(g.can_fast_discard(&[0, 1, 2]));
+
+        // Compare fast PlayHand against queued PlayHand (forced via a no-op modifier key).
+        let mut fast = g.clone();
+        fast.step(&Action::PlayHand(vec![0, 1, 2, 3, 4])).unwrap();
+        let mut slow = g.clone();
+        slow.gs
+            .modifiers
+            .insert("__force_slow".into(), crate::state::LuaValue::Bool(false));
+        assert!(!slow.can_fast_play_hand());
+        slow.step(&Action::PlayHand(vec![0, 1, 2, 3, 4])).unwrap();
+        slow.gs.modifiers.remove("__force_slow");
+        assert_eq!(
+            canon::digest(&fast.snapshot()),
+            canon::digest(&slow.snapshot())
+        );
+
+        // Compare fast Discard against queued Discard.
+        let mut fast_d = g.clone();
+        fast_d.step(&Action::Discard(vec![0, 1, 2])).unwrap();
+        let mut slow_d = g.clone();
+        slow_d
+            .gs
+            .modifiers
+            .insert("__force_slow".into(), crate::state::LuaValue::Bool(false));
+        assert!(!slow_d.can_fast_discard(&[0, 1, 2]));
+        slow_d.step(&Action::Discard(vec![0, 1, 2])).unwrap();
+        slow_d.gs.modifiers.remove("__force_slow");
+        assert_eq!(
+            canon::digest(&fast_d.snapshot()),
+            canon::digest(&slow_d.snapshot())
+        );
+
+        // Snapshot with a Boss Blind key (`bl_eye`) whose `boss` flag was edited to `false`:
+        // `blind_debuff_hand` and `can_fast_discard` must still treat it as The Eye.
+        let mut snap = g.snapshot();
+        snap["blind"]["key"] = serde_json::json!("bl_eye");
+        snap["blind"]["boss"] = serde_json::json!(false);
+        let mut edited = Game::from_snapshot(&snap).unwrap();
+        assert!(!edited.can_fast_discard(&[0, 1]));
+        edited.step(&Action::PlayHand(vec![0])).unwrap(); // High Card recorded in eye_hands
+        let chips_before = edited.gs.chips;
+        edited.step(&Action::PlayHand(vec![0])).unwrap(); // Repeat High Card -> debuffed by The Eye
+        assert_eq!(edited.gs.chips, chips_before);
+        assert!(edited.gs.sim.last_score.unwrap().debuffed);
+
+        // Deck limit refresh before draw after `replace_state`: deck > old deck_limit.
+        let mut bigger = g.clone();
+        let mut extra_card = bigger.gs.areas.deck()[0];
+        extra_card.sort_id = bigger.gs.next_sort_id();
+        bigger.gs.areas.push(AreaId::Deck, extra_card);
+        let deck_len = bigger.gs.areas.deck().len() as f64;
+        let bigger_snap = bigger.snapshot();
+        let mut fast_lim = g.clone();
+        fast_lim.rt.areas.deck_limit = deck_len - 1.0;
+        fast_lim.replace_state(&bigger_snap).unwrap();
+        let mut slow_lim = fast_lim.clone();
+        slow_lim
+            .gs
+            .modifiers
+            .insert("__force_slow".into(), crate::state::LuaValue::Bool(false));
+        fast_lim.step(&Action::Discard(vec![0])).unwrap();
+        slow_lim.step(&Action::Discard(vec![0])).unwrap();
+        assert_eq!(fast_lim.rt.areas.deck_limit, deck_len);
+        assert_eq!(fast_lim.rt.areas.deck_limit, slow_lim.rt.areas.deck_limit);
+
+        let mut fast_lim_p = g.clone();
+        fast_lim_p.rt.areas.deck_limit = deck_len - 1.0;
+        fast_lim_p.replace_state(&bigger_snap).unwrap();
+        let mut slow_lim_p = fast_lim_p.clone();
+        slow_lim_p
+            .gs
+            .modifiers
+            .insert("__force_slow".into(), crate::state::LuaValue::Bool(false));
+        fast_lim_p.step(&Action::PlayHand(vec![0])).unwrap();
+        slow_lim_p.step(&Action::PlayHand(vec![0])).unwrap();
+        assert_eq!(fast_lim_p.rt.areas.deck_limit, deck_len);
+        assert_eq!(
+            fast_lim_p.rt.areas.deck_limit,
+            slow_lim_p.rt.areas.deck_limit
+        );
+
+        // Fractional hand_size < 1.0 must bypass both fast paths.
+        let mut frac = g.clone();
+        frac.gs.hand_size = 0.5;
+        assert!(!frac.can_fast_play_hand());
+        assert!(!frac.can_fast_discard(&[0]));
+
+        // Card with missing base must bypass fast discard.
+        let mut nobase = g.clone();
+        nobase.gs.areas.hand_mut()[0].base = None;
+        assert!(!nobase.can_fast_discard(&[0]));
     }
 }
