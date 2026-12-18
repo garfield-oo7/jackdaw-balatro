@@ -247,6 +247,33 @@ impl Game {
         // reads them, so the port doesn't keep them.
     }
 
+    /// Fast check for whether any `NOT_PLAYING` area holds one of the eight centers with
+    /// per-frame `Card:update` values (`update_cards`).
+    pub(crate) fn has_update_cards(&self) -> bool {
+        use jackdaw_data::centers::{
+            C_TEMPERANCE, J_CLOUD_9, J_DRIVERS_LICENSE, J_STEEL_JOKER, J_STENCIL, J_STONE,
+            J_SWASHBUCKLER, J_THROWBACK,
+        };
+        for a in AreaId::NOT_PLAYING {
+            for c in self.gs.areas.get(a) {
+                if matches!(
+                    c.center,
+                    J_STEEL_JOKER
+                        | J_STONE
+                        | J_CLOUD_9
+                        | J_DRIVERS_LICENSE
+                        | J_STENCIL
+                        | J_SWASHBUCKLER
+                        | J_THROWBACK
+                        | C_TEMPERANCE
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// One frame of `Card:update` for every card (card.lua:4157-4248): the values some cards keep
     /// fresh every frame. Lua runs it after the frame's event and state handler, so a card's
     /// code sees the values as of the end of the previous event.
@@ -310,10 +337,20 @@ impl Game {
             .filter(|c| c.set() == CenterSet::Joker)
             .map(|c| c.sell_cost)
             .sum();
-        let sells: Vec<(u32, f64)> = if present & 32 != 0 {
-            jokers.iter().map(|c| (c.sort_id, c.sell_cost)).collect()
+        let mut sells_inline = [(0u32, 0.0f64); 16];
+        let sells_spill: Vec<(u32, f64)>;
+        let sells: &[(u32, f64)] = if present & 32 != 0 {
+            if jokers.len() <= sells_inline.len() {
+                for (dst, c) in sells_inline.iter_mut().zip(jokers.iter()) {
+                    *dst = (c.sort_id, c.sell_cost);
+                }
+                &sells_inline[..jokers.len()]
+            } else {
+                sells_spill = jokers.iter().map(|c| (c.sort_id, c.sell_cost)).collect();
+                &sells_spill
+            }
         } else {
-            Vec::new()
+            &[]
         };
         let skips = self.gs.skips;
         for a in AreaId::NOT_PLAYING {

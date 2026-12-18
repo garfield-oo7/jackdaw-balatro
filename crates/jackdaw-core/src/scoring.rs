@@ -231,6 +231,13 @@ impl Game {
 
     /// `G.FUNCS.evaluate_play()` (state_events.lua:571-1086).
     pub(crate) fn evaluate_play(&mut self) {
+        self.evaluate_play_inner(false);
+    }
+
+    /// Inner `evaluate_play`. When `defer_set_chips` is true and no other events are queued (nor
+    /// `HOOK_AFTER` / `debuff_played_cards` present), returns `Some(new_chips)` without pushing
+    /// `Event::SetChips` to `self.rt.queue`, avoiding `VecDeque` allocation on the fast path.
+    pub(crate) fn evaluate_play_inner(&mut self, defer_set_chips: bool) -> Option<f64> {
         let full_hand = self.gs.areas.ids(AreaId::Play);
         // Single pass over jokers for scoring hooks and passive flags; also scan consumables
         // for the four passive flags so accepted snapshots with jokers in `areas.consumables`
@@ -279,9 +286,7 @@ impl Game {
                 shortcut,
             },
         );
-        let Some(text) = info.hand else {
-            return;
-        };
+        let text = info.hand?;
         let h = self.gs.hand_mut(text);
         h.played += 1.0;
         h.played_this_round += 1.0;
@@ -755,17 +760,27 @@ impl Game {
         }
 
         let total = lua::floor(lua::mul(hand_chips, mult));
-        self.queue(Event::SetChips(lua::add(self.gs.chips, total)));
-        if hooks & HOOK_AFTER != 0 {
-            for j in self.gs.areas.ids(AreaId::Jokers) {
-                let mut ctx = self.scoring_ctx(Kind::After, &s);
-                ctx.cardarea = Some(AreaId::Jokers);
-                self.eval_joker(j, &mut ctx);
+        let new_chips = lua::add(self.gs.chips, total);
+        let deferred = if defer_set_chips
+            && self.rt.queue.is_empty()
+            && hooks & HOOK_AFTER == 0
+            && self.gs.modifiers.is_empty()
+        {
+            Some(new_chips)
+        } else {
+            self.queue(Event::SetChips(new_chips));
+            if hooks & HOOK_AFTER != 0 {
+                for j in self.gs.areas.ids(AreaId::Jokers) {
+                    let mut ctx = self.scoring_ctx(Kind::After, &s);
+                    ctx.cardarea = Some(AreaId::Jokers);
+                    self.eval_joker(j, &mut ctx);
+                }
             }
-        }
-        if self.gs.modifier("debuff_played_cards").is_some() {
-            self.queue(Event::PermaDebuff(scoring.to_vec()));
-        }
+            if self.gs.modifier("debuff_played_cards").is_some() {
+                self.queue(Event::PermaDebuff(scoring.to_vec()));
+            }
+            None
+        };
         self.gs.sim.last_score = Some(LastScore {
             hand_type: text,
             chips: hand_chips,
@@ -775,6 +790,7 @@ impl Game {
             dollars: self.rt.dollar_buffer,
             debuffed,
         });
+        deferred
     }
 }
 

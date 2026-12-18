@@ -366,31 +366,12 @@ impl Game {
     /// `G.hand:sort()` with `G.hand.config.sort` (cardarea.lua:577-590).
     pub(crate) fn sort_hand(&mut self) {
         let suit = self.gs.hand_sort == HandSort::SuitDesc;
-        let hand = self.gs.areas.hand();
-        // get_nominal is unique per card (unique_val), so the order is total and every correct
-        // sort gives the same hand. After a draw only the new last card is out of place: move it
-        // into position.
-        let n = hand.len();
+        let n = self.gs.areas.hand().len();
         if (2..=16).contains(&n) {
-            let mut keys = [0.0; 16];
-            for (k, c) in keys[..n].iter_mut().zip(hand.iter()) {
-                *k = c.get_nominal(suit);
-            }
-            let (rest, last) = (&keys[..n - 1], keys[n - 1]);
-            if rest.windows(2).all(|w| w[0] > w[1]) {
-                let at = rest.partition_point(|&k| k > last);
-                self.gs.areas.move_card(AreaId::Hand, n - 1, at);
-                return;
-            }
-            let mut order = [0usize; 16];
-            for (i, slot) in order[..n].iter_mut().enumerate() {
-                *slot = i;
-            }
-            order[..n]
-                .sort_by(|&a, &b| keys[b].partial_cmp(&keys[a]).expect("nominals are finite"));
-            self.gs.areas.reorder(AreaId::Hand, &order[..n]);
+            self.gs.areas.sort_hand_small(suit);
             return;
         }
+        let hand = self.gs.areas.hand();
         let mut keys = [0.0; 64];
         if (17..=keys.len()).contains(&n) {
             for (k, c) in keys.iter_mut().zip(hand.iter()) {
@@ -470,14 +451,92 @@ impl Game {
         self.queue(Event::PlayHandQueued);
     }
 
+    /// Fast path for `Action::PlayHand` on standard blinds with no queued events, modifiers,
+    /// or tags: executes `Hand -> Play`, `evaluate_play`, `Play -> Discard`, `Deck -> Hand`, and
+    /// `sort_hand` directly without allocating `rt.highlighted` or `rt.queue`. Returns `true`
+    /// when the play fully settled back into `SelectingHand`, or `false` when normal `settle()`
+    /// must finish (e.g. a joker queued an event, a card shattered, or the blind ended).
+    pub(crate) fn play_hand_fast(&mut self, sorted_pos: &[usize]) -> bool {
+        if let Some(b) = self.gs.blind.as_mut() {
+            b.triggered = false;
+        }
+        self.clear_forced_selection();
+        self.set_state(LuaState::HandPlayed, true);
+        self.gs.current_round.hands_left += -1.0;
+        self.gs.areas.play_from_hand_positions(sorted_pos);
+        // Match the pre-scoring per-frame `Card:update` pass (including `deck_limit` refresh
+        // before cards are drawn from the deck).
+        if self.has_update_cards() {
+            self.update_cards();
+        } else {
+            self.rt.areas.deck_limit = self
+                .rt
+                .areas
+                .deck_limit
+                .max(self.gs.areas.deck().len() as f64);
+        }
+
+        let deferred_chips = self.evaluate_play_inner(true);
+        let any_gone = self
+            .gs
+            .areas
+            .play()
+            .iter()
+            .any(|c| c.shattered || c.destroyed);
+        if let Some(new_chips) = deferred_chips
+            && self.rt.queue.is_empty()
+            && !any_gone
+        {
+            self.gs.chips = new_chips;
+            self.gs.areas.discard_all_play();
+            self.gs.hands_played += 1.0;
+            self.gs.current_round.hands_played += 1.0;
+            let blind_chips = self.gs.blind.as_ref().map_or(0.0, |b| b.chips);
+            if crate::lua::sub(self.gs.chips, blind_chips) >= 0.0
+                || self.gs.current_round.hands_left < 1.0
+            {
+                self.set_state(LuaState::NewRound, false);
+                self.update_cards();
+                return false;
+            }
+            if self.hand_limit() <= 0.0 && self.gs.areas.hand().is_empty() {
+                self.set_state(LuaState::GameOver, false);
+                self.update_cards();
+                return false;
+            }
+            let deck = self.gs.areas.deck().len() as i64;
+            let space = deck
+                .min(self.hand_limit() as i64 - self.gs.areas.hand().len() as i64)
+                .max(0) as usize;
+            if space > 0 {
+                self.gs.areas.draw_deck_to_hand_fast(space, false);
+                self.sort_hand();
+            }
+            if let Some(b) = self.gs.blind.as_mut() {
+                b.prepped = false;
+            }
+            if !self.gs.areas.hand().is_empty() || !self.gs.areas.deck().is_empty() {
+                self.set_state(LuaState::SelectingHand, true);
+                self.update_cards();
+                return true;
+            }
+            self.set_state(LuaState::SelectingHand, false);
+            self.update_cards();
+            return false;
+        }
+        // Fallback: preserve exact queue order `[AfterPlay, StateIncomplete, <events queued by
+        // evaluate_play>, SetChips]`.
+        if let Some(new_chips) = deferred_chips {
+            self.queue(Event::SetChips(new_chips));
+        }
+        self.rt.queue.push_front(Event::StateIncomplete);
+        self.rt.queue.push_front(Event::AfterPlay);
+        false
+    }
+
     /// `ability.forced_selection = nil` on every playing card (state_events.lua:384, 459).
     fn clear_forced_selection(&mut self) {
-        // Clearing a flag: any order does.
-        self.gs.areas.for_each_card_mut(|a, c| {
-            if c.ability.forced_selection && AreaId::PLAYING.contains(&a) {
-                c.ability.forced_selection = false;
-            }
-        });
+        self.gs.areas.clear_forced_selection();
     }
 
     /// `G.FUNCS.discard_cards_from_highlighted(e, hook)` (state_events.lua:379-448).

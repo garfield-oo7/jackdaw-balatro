@@ -201,9 +201,10 @@ impl Game {
     /// callers that drop the run then, like the envs' hot paths.
     pub fn step_in_place(&mut self, action: &Action) -> Result<(), StepError> {
         self.trace.clear();
-        self.apply(action)?;
-        self.settle();
-        if self.poll_hand_size() {
+        if !self.apply(action)? {
+            self.settle();
+        }
+        if !self.gs.modifiers.is_empty() && self.poll_hand_size() {
             self.settle();
         }
         self.settle_juice();
@@ -216,9 +217,10 @@ impl Game {
     pub fn step(&mut self, action: &Action) -> Result<(), StepError> {
         let mut next = self.clone();
         next.trace.clear();
-        next.apply(action)?;
-        next.settle();
-        if next.poll_hand_size() {
+        if !next.apply(action)? {
+            next.settle();
+        }
+        if !next.gs.modifiers.is_empty() && next.poll_hand_size() {
             next.settle();
         }
         next.settle_juice();
@@ -337,7 +339,73 @@ impl Game {
         Ok(ids)
     }
 
-    fn apply(&mut self, action: &Action) -> Result<(), StepError> {
+    /// Validate a play/discard selection and return the hand positions in ascending order.
+    fn select_positions(
+        &self,
+        cards: &[usize],
+    ) -> Result<([usize; HAND_HIGHLIGHT_LIMIT], usize), StepError> {
+        let hand = self.gs.areas.hand();
+        let n = cards.len();
+        if n == 0 {
+            return illegal("select at least one card");
+        }
+        if n > HAND_HIGHLIGHT_LIMIT {
+            return illegal("select at most five cards");
+        }
+        let hlen = hand.len();
+        let mut pos = [0usize; HAND_HIGHLIGHT_LIMIT];
+        for (k, &i) in cards.iter().enumerate() {
+            if i >= hlen {
+                return illegal(format!("hand index {i} out of range"));
+            }
+            if pos[..k].contains(&i) {
+                return illegal(format!("hand index {i} selected twice"));
+            }
+            pos[k] = i;
+        }
+        // Cerulean Bell's card can't be unselected.
+        if let Some(fi) = hand.iter().position(|c| c.ability.forced_selection)
+            && !pos[..n].contains(&fi)
+        {
+            return illegal("the forced card (Cerulean Bell) must be selected");
+        }
+        // Sort the <= 5 positions ascending.
+        for i in 1..n {
+            let v = pos[i];
+            let mut j = i;
+            while j > 0 && v < pos[j - 1] {
+                pos[j] = pos[j - 1];
+                j -= 1;
+            }
+            pos[j] = v;
+        }
+        Ok((pos, n))
+    }
+
+    fn can_fast_play_hand(&self) -> bool {
+        self.gs.areas.play().is_empty()
+            && self.rt.queue.is_empty()
+            && self.rt.highlighted.is_empty()
+            && self.gs.modifiers.is_empty()
+            && self.gs.tags.is_empty()
+            && self.gs.current_round.hands_played >= 0.0
+            && self.hand_limit() >= 1.0
+            && !matches!(
+                self.active_boss_name(),
+                "The Hook"
+                    | "Crimson Heart"
+                    | "The Fish"
+                    | "The Tooth"
+                    | "Cerulean Bell"
+                    | "The Wheel"
+                    | "The Mark"
+                    | "The House"
+                    | "The Serpent"
+            )
+    }
+
+    /// Apply `action`. Returns `Ok(true)` when the action already settled completely.
+    fn apply(&mut self, action: &Action) -> Result<bool, StepError> {
         match action {
             Action::SelectBlind => {
                 self.require(LuaState::BlindSelect)?;
@@ -347,6 +415,10 @@ impl Game {
                 self.require(LuaState::SelectingHand)?;
                 if self.gs.current_round.hands_left <= 0.0 {
                     return illegal("no hands left");
+                }
+                if self.can_fast_play_hand() {
+                    let (pos, n) = self.select_positions(cards)?;
+                    return Ok(self.play_hand_fast(&pos[..n]));
                 }
                 let ids = self.select(cards)?;
                 self.rt.highlighted.clear();
@@ -555,6 +627,6 @@ impl Game {
                 self.use_consumable_card(id, AreaId::Consumables);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
