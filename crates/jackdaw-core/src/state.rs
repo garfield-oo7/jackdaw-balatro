@@ -350,28 +350,56 @@ impl FromIterator<CenterId> for CenterBits {
 }
 
 /// `G.GAME.bosses_used`: how often each boss appeared, by blind index (`None`: no entry).
-#[derive(Clone, Copy, PartialEq)]
-pub struct BossCounts([Option<f64>; jackdaw_data::BLINDS.len()]);
+/// Stored as a presence bitmap plus raw `f64` slots so every `f64` bit pattern (including
+/// signed zero and all NaN payloads) is preserved while shrinking the table from 480 B to 248 B.
+#[derive(Clone, Copy)]
+pub struct BossCounts {
+    present: u64,
+    vals: [f64; jackdaw_data::BLINDS.len()],
+}
 
 impl BossCounts {
     pub fn empty() -> BossCounts {
-        BossCounts([None; jackdaw_data::BLINDS.len()])
+        const { assert!(jackdaw_data::BLINDS.len() <= 64) };
+        BossCounts {
+            present: 0,
+            vals: [0.0; jackdaw_data::BLINDS.len()],
+        }
     }
 
     pub fn get(&self, b: BlindId) -> Option<f64> {
-        self.0[usize::from(b.0)]
+        let i = usize::from(b.0);
+        ((self.present & (1u64 << i)) != 0).then(|| self.vals[i])
     }
 
     pub fn set(&mut self, b: BlindId, n: f64) {
-        self.0[usize::from(b.0)] = Some(n);
+        let i = usize::from(b.0);
+        self.present |= 1u64 << i;
+        self.vals[i] = n;
     }
 
     /// The entries, in blind order.
     pub fn iter(&self) -> impl Iterator<Item = (BlindId, f64)> + '_ {
-        self.0
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| n.map(|n| (BlindId(i as u8), n)))
+        self.vals.iter().enumerate().filter_map(|(i, &n)| {
+            ((self.present & (1u64 << i)) != 0).then_some((BlindId(i as u8), n))
+        })
+    }
+}
+
+impl PartialEq for BossCounts {
+    fn eq(&self, other: &BossCounts) -> bool {
+        if self.present != other.present {
+            return false;
+        }
+        let mut m = self.present;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.vals[i] != other.vals[i] {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -794,5 +822,29 @@ mod tests {
             panic!("expected nested table");
         };
         assert_eq!(t["nested"].as_num().unwrap().to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn boss_counts_preserves_signed_zero_and_nan_eq() {
+        let b = jackdaw_data::blinds::BL_HOOK;
+        let mut a = BossCounts::empty();
+        a.set(b, -0.0);
+        let c = a;
+        assert_eq!(c.get(b).unwrap().to_bits(), (-0.0f64).to_bits());
+        let mut pos = BossCounts::empty();
+        pos.set(b, 0.0);
+        assert_eq!(a, pos);
+        let mut nan1 = BossCounts::empty();
+        nan1.set(b, f64::NAN);
+        assert_ne!(nan1, nan1);
+        assert_ne!(nan1, BossCounts::empty());
+        // Direct Rust callers can also store the sNaN bit pattern OptF64 reserves for None.
+        let snan = f64::from_bits(0x7FF4_0000_0000_0001);
+        let mut s = BossCounts::empty();
+        s.set(b, snan);
+        assert_eq!(s.get(b).unwrap().to_bits(), snan.to_bits());
+        assert_eq!(s.iter().count(), 1);
+        assert_ne!(s, BossCounts::empty());
+        assert_ne!(s, s);
     }
 }

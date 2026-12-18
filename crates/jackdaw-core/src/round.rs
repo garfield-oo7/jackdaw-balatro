@@ -18,19 +18,31 @@ impl Game {
     /// it is gone (card.lua:2937). Run as a step comes to rest: none of them fails and holds
     /// again within one step, so this stops each shake where the game would.
     pub(crate) fn settle_juice(&mut self) {
+        if !self.gs.areas.jokers().iter().any(|c| c.juice) {
+            return;
+        }
         let hands_played = self.gs.current_round.hands_played;
         let discards_used = self.gs.current_round.discards_used;
-        self.gs.areas.jokers_mut().for_each(|c| {
+        let mut to_clear = crate::area::Ids::from_slice(&[]);
+        for c in self.gs.areas.jokers() {
             if c.juice {
-                c.juice = match c.name() {
+                let keep = match c.name() {
                     "DNA" => hands_played == 0.0,
                     "Trading Card" => discards_used == 0.0,
                     "Loyalty Card" => c.ability.loyalty_remaining.get() == Some(0.0),
                     "Invisible Joker" => true,
                     _ => false,
                 };
+                if !keep {
+                    to_clear.push(c.sort_id);
+                }
             }
-        });
+        }
+        for id in to_clear {
+            if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
+                c.juice = false;
+            }
+        }
     }
 
     /// `end_round()`: queued.
@@ -43,11 +55,19 @@ impl Game {
         // `G.RESET_JIGGLES = true` (state_events.lua:95): Trading Card's shake checks it
         // (card.lua:2488), so it stops with the round. `new_round` clears it, and only the next
         // round's first hand drawn starts the shake again.
-        self.gs.areas.jokers_mut().for_each(|c| {
-            if c.name() == "Trading Card" {
-                c.juice = false;
-            }
-        });
+        if self
+            .gs
+            .areas
+            .jokers()
+            .iter()
+            .any(|c| c.name() == "Trading Card" && c.juice)
+        {
+            self.gs.areas.jokers_mut().for_each(|c| {
+                if c.name() == "Trading Card" {
+                    c.juice = false;
+                }
+            });
+        }
         let blind_chips = self.gs.blind.as_ref().map_or(0.0, |b| b.chips);
         let mut game_over = crate::lua::sub(self.gs.chips, blind_chips) < 0.0;
         for id in self.gs.areas.ids(AreaId::Jokers) {
@@ -229,10 +249,18 @@ impl Game {
                 self.gs
                     .round_resets
                     .set_blind_state(BlindSlot::Boss, "Defeated");
+                let mut to_clear = crate::area::Ids::from_slice(&[]);
                 for a in AreaId::PLAYING {
-                    self.gs.areas.get_mut(a).for_each(|c| {
+                    for c in self.gs.areas.get(a) {
+                        if c.ability.played_this_ante {
+                            to_clear.push(c.sort_id);
+                        }
+                    }
+                }
+                for id in to_clear {
+                    if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
                         c.ability.played_this_ante = false;
-                    });
+                    }
                 }
             }
         }
@@ -246,11 +274,19 @@ impl Game {
         self.reset_mail_rank();
         self.reset_ancient_card();
         self.reset_castle_card();
+        let mut to_clear = crate::area::Ids::from_slice(&[]);
         for a in AreaId::PLAYING {
-            self.gs.areas.get_mut(a).for_each(|c| {
+            for c in self.gs.areas.get(a) {
+                if c.ability.discarded || c.ability.forced_selection {
+                    to_clear.push(c.sort_id);
+                }
+            }
+        }
+        for id in to_clear {
+            if let Some(c) = self.gs.areas.card_mut_no_forced(id) {
                 c.ability.discarded = false;
                 c.ability.forced_selection = false;
-            });
+            }
         }
     }
 

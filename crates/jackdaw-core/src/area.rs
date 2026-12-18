@@ -11,6 +11,8 @@
 //! anywhere else unless it stays flipped (cardarea.lua:38). The snapshot writes deck and
 //! discard cards as face up, since their facing carries no information there.
 
+use std::sync::Arc;
+
 use crate::card::{Card, Facing};
 use crate::rng::{Rng, shuffle};
 
@@ -324,41 +326,602 @@ fn land(card: &mut Card, id: AreaId, stay_flipped: bool) {
 /// ([`Areas::remove_card`]) leaves the arena and its slot is reused.
 ///
 /// Equality and `Debug` see the areas' card sequences, not the arena's layout.
+const HOME_INLINE: usize = 64;
+
+/// Per-slot area tags, stored inline for arenas up to 64 cards (the common case) so `Areas::clone`
+/// skips a heap allocation for `home`.
+struct HomeVec {
+    len: usize,
+    inline: [u8; HOME_INLINE],
+    spill: Vec<u8>,
+}
+
+impl Default for HomeVec {
+    fn default() -> Self {
+        HomeVec {
+            len: 0,
+            inline: [FREE; HOME_INLINE],
+            spill: Vec::new(),
+        }
+    }
+}
+
+impl Clone for HomeVec {
+    fn clone(&self) -> Self {
+        if self.len <= HOME_INLINE {
+            HomeVec {
+                len: self.len,
+                inline: self.inline,
+                spill: Vec::new(),
+            }
+        } else {
+            HomeVec {
+                len: self.len,
+                inline: [FREE; HOME_INLINE],
+                spill: self.spill.clone(),
+            }
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.len = source.len;
+        if source.len <= HOME_INLINE {
+            self.inline[..source.len].copy_from_slice(&source.inline[..source.len]);
+            self.spill.clear();
+        } else {
+            self.spill.clone_from(&source.spill);
+        }
+    }
+}
+
+impl HomeVec {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.len <= HOME_INLINE {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len <= HOME_INLINE {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.spill
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: u8) {
+        if self.len < HOME_INLINE {
+            self.inline[self.len] = val;
+        } else {
+            if self.len == HOME_INLINE {
+                self.spill.clear();
+                self.spill.reserve(HOME_INLINE * 2);
+                self.spill.extend_from_slice(&self.inline);
+            }
+            self.spill.push(val);
+        }
+        self.len += 1;
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+    }
+
+    fn resize(&mut self, new_len: usize, val: u8) {
+        if new_len <= HOME_INLINE {
+            if new_len > self.len {
+                self.inline[self.len..new_len].fill(val);
+            }
+            self.spill.clear();
+        } else {
+            if self.len <= HOME_INLINE {
+                self.spill.clear();
+                self.spill.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.spill.resize(new_len, val);
+        }
+        self.len = new_len;
+    }
+}
+
+impl std::ops::Deref for HomeVec {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for HomeVec {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+const LIST_INLINE: usize = 8;
+
+/// An area's slot list: inline up to 8 cards (covers Hand, Play, Jokers, Consumables, Shop,
+/// Pack, and small Discard with zero heap allocations) and copy-on-write `Arc<Vec<u32>>` with
+/// a logical length for larger areas (Deck, big Discard) so `Clone` and popping from the top
+/// of `Deck` allocate nothing.
+enum AreaList {
+    Inline { len: u8, buf: [u32; LIST_INLINE] },
+    Shared { buf: Arc<Vec<u32>>, len: usize },
+}
+
+impl Default for AreaList {
+    fn default() -> Self {
+        AreaList::Inline {
+            len: 0,
+            buf: [0; LIST_INLINE],
+        }
+    }
+}
+
+impl Clone for AreaList {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            AreaList::Inline { len, buf } => AreaList::Inline {
+                len: *len,
+                buf: *buf,
+            },
+            AreaList::Shared { buf, len } => {
+                if *len <= LIST_INLINE {
+                    let mut out = [0u32; LIST_INLINE];
+                    out[..*len].copy_from_slice(&buf[..*len]);
+                    AreaList::Inline {
+                        len: *len as u8,
+                        buf: out,
+                    }
+                } else {
+                    AreaList::Shared {
+                        buf: Arc::clone(buf),
+                        len: *len,
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        match source {
+            AreaList::Inline { len, buf } => {
+                *self = AreaList::Inline {
+                    len: *len,
+                    buf: *buf,
+                };
+            }
+            AreaList::Shared { buf, len } => {
+                if *len <= LIST_INLINE {
+                    let mut out = [0u32; LIST_INLINE];
+                    out[..*len].copy_from_slice(&buf[..*len]);
+                    *self = AreaList::Inline {
+                        len: *len as u8,
+                        buf: out,
+                    };
+                } else if let AreaList::Shared {
+                    buf: dst_buf,
+                    len: dst_len,
+                } = self
+                    && Arc::ptr_eq(dst_buf, buf)
+                {
+                    *dst_len = *len;
+                } else {
+                    *self = AreaList::Shared {
+                        buf: Arc::clone(buf),
+                        len: *len,
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl AreaList {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            AreaList::Inline { len, buf } => &buf[..*len as usize],
+            AreaList::Shared { buf, len } => &buf[..*len],
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            AreaList::Inline { len, .. } => *len as usize,
+            AreaList::Shared { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn make_vec(&mut self, extra: usize) -> &mut Vec<u32> {
+        match self {
+            AreaList::Inline { len, buf } => {
+                let n = *len as usize;
+                let mut v = Vec::with_capacity((n + extra).max(16));
+                v.extend_from_slice(&buf[..n]);
+                *self = AreaList::Shared {
+                    buf: Arc::new(v),
+                    len: n,
+                };
+                match self {
+                    AreaList::Shared { buf, .. } => Arc::make_mut(buf),
+                    AreaList::Inline { .. } => unreachable!(),
+                }
+            }
+            AreaList::Shared { buf, len } => {
+                let v = Arc::make_mut(buf);
+                v.truncate(*len);
+                v
+            }
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u32] {
+        match self {
+            AreaList::Inline { len, buf } => &mut buf[..*len as usize],
+            AreaList::Shared { buf, len } => {
+                let v = Arc::make_mut(buf);
+                v.truncate(*len);
+                &mut v[..]
+            }
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: u32) {
+        match self {
+            AreaList::Inline { len, buf } if (*len as usize) < LIST_INLINE => {
+                buf[*len as usize] = val;
+                *len += 1;
+            }
+            _ => {
+                let v = self.make_vec(1);
+                v.push(val);
+                let new_len = v.len();
+                if let AreaList::Shared { len, .. } = self {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: usize, val: u32) {
+        match self {
+            AreaList::Inline { len, buf } if (*len as usize) < LIST_INLINE => {
+                let n = *len as usize;
+                buf.copy_within(idx..n, idx + 1);
+                buf[idx] = val;
+                *len += 1;
+            }
+            _ => {
+                let v = self.make_vec(1);
+                v.insert(idx, val);
+                let new_len = v.len();
+                if let AreaList::Shared { len, .. } = self {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize) -> u32 {
+        match self {
+            AreaList::Inline { len, buf } => {
+                let n = *len as usize;
+                let val = buf[idx];
+                buf.copy_within(idx + 1..n, idx);
+                *len -= 1;
+                val
+            }
+            AreaList::Shared { buf, len } => {
+                let v = Arc::make_mut(buf);
+                v.truncate(*len);
+                let val = v.remove(idx);
+                *len = v.len();
+                val
+            }
+        }
+    }
+
+    #[inline]
+    fn swap(&mut self, i: usize, j: usize) {
+        self.as_mut_slice().swap(i, j);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            AreaList::Inline { len, .. } => *len = 0,
+            AreaList::Shared { len, .. } => *len = 0,
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            AreaList::Inline { len, .. } => {
+                if new_len < *len as usize {
+                    *len = new_len as u8;
+                }
+            }
+            AreaList::Shared { len, .. } => {
+                if new_len < *len {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, src: &[u32]) {
+        if src.is_empty() {
+            return;
+        }
+        match self {
+            AreaList::Inline { len, buf } if (*len as usize) + src.len() <= LIST_INLINE => {
+                let n = *len as usize;
+                buf[n..n + src.len()].copy_from_slice(src);
+                *len = (n + src.len()) as u8;
+            }
+            _ => {
+                let v = self.make_vec(src.len());
+                v.extend_from_slice(src);
+                let new_len = v.len();
+                if let AreaList::Shared { len, .. } = self {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_rev_slice(&mut self, src: &[u32]) {
+        if src.is_empty() {
+            return;
+        }
+        match self {
+            AreaList::Inline { len, buf } if (*len as usize) + src.len() <= LIST_INLINE => {
+                let mut n = *len as usize;
+                for &x in src.iter().rev() {
+                    buf[n] = x;
+                    n += 1;
+                }
+                *len = n as u8;
+            }
+            _ => {
+                let v = self.make_vec(src.len());
+                v.extend(src.iter().rev().copied());
+                let new_len = v.len();
+                if let AreaList::Shared { len, .. } = self {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    fn extend_iter(&mut self, iter: impl ExactSizeIterator<Item = u32>) {
+        let add = iter.len();
+        if add == 0 {
+            return;
+        }
+        match self {
+            AreaList::Inline { len, buf } if (*len as usize) + add <= LIST_INLINE => {
+                let mut n = *len as usize;
+                for x in iter {
+                    buf[n] = x;
+                    n += 1;
+                }
+                *len = n as u8;
+            }
+            _ => {
+                let v = self.make_vec(add);
+                v.extend(iter);
+                let new_len = v.len();
+                if let AreaList::Shared { len, .. } = self {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    fn splice_front(&mut self, iter: impl ExactSizeIterator<Item = u32>) {
+        let add = iter.len();
+        if add == 0 {
+            return;
+        }
+        match self {
+            AreaList::Inline { len, buf } if (*len as usize) + add <= LIST_INLINE => {
+                let n = *len as usize;
+                buf.copy_within(0..n, add);
+                for (i, x) in iter.enumerate() {
+                    buf[i] = x;
+                }
+                *len = (n + add) as u8;
+            }
+            _ => {
+                let v = self.make_vec(add);
+                v.splice(0..0, iter);
+                let new_len = v.len();
+                if let AreaList::Shared { len, .. } = self {
+                    *len = new_len;
+                }
+            }
+        }
+    }
+
+    fn drain_front(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        match self {
+            AreaList::Inline { len, buf } => {
+                let n = *len as usize;
+                buf.copy_within(count..n, 0);
+                *len = (n - count) as u8;
+            }
+            AreaList::Shared { buf, len } => {
+                let v = Arc::make_mut(buf);
+                v.truncate(*len);
+                v.drain(..count);
+                *len = v.len();
+            }
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&u32) -> bool) {
+        match self {
+            AreaList::Inline { len, buf } => {
+                let n = *len as usize;
+                let mut out = 0usize;
+                for i in 0..n {
+                    let x = buf[i];
+                    if keep(&x) {
+                        buf[out] = x;
+                        out += 1;
+                    }
+                }
+                *len = out as u8;
+            }
+            AreaList::Shared { buf, len } => {
+                let v = Arc::make_mut(buf);
+                v.truncate(*len);
+                v.retain(|x| keep(x));
+                *len = v.len();
+            }
+        }
+    }
+}
+
+/// Bit 63 of `ov_mask`: set if any slot `>= 63` is present in `ov`.
+const OV_HIGH: u64 = 1u64 << 63;
+
+/// Maximum sparse overrides held on a shared `cards` arena before materializing.
+const OV_LIMIT: usize = 20;
+
+#[inline(always)]
+fn ov_bit(slot: usize) -> u64 {
+    if slot < 63 { 1u64 << slot } else { OV_HIGH }
+}
+
+static EMPTY_OV_SLOTS: [u16; OV_LIMIT] = [0; OV_LIMIT];
+
+#[cold]
+#[inline(never)]
+fn card_at_slow<'a>(
+    cards: &'a [Card],
+    ov_slots: &'a [u16; OV_LIMIT],
+    ov: &'a [Card],
+    slot: usize,
+) -> &'a Card {
+    if slot < u16::MAX as usize {
+        let target = slot as u16;
+        let len = ov.len();
+        for (i, &s) in ov_slots[..len].iter().enumerate() {
+            if s == target {
+                return &ov[i];
+            }
+        }
+    }
+    &cards[slot]
+}
+
+#[inline(always)]
+fn card_at_parts<'a>(
+    cards: &'a [Card],
+    ov_mask: u64,
+    ov_slots: &'a [u16; OV_LIMIT],
+    ov: &'a [Card],
+    slot: usize,
+) -> &'a Card {
+    if ov_mask != 0 && (ov_mask & ov_bit(slot)) != 0 {
+        return card_at_slow(cards, ov_slots, ov, slot);
+    }
+    &cards[slot]
+}
+
 #[derive(Default)]
 pub struct Areas {
-    /// The cards, by slot. A free slot holds a stale card no area lists.
-    cards: Vec<Card>,
+    /// The cards, by slot (copy-on-write across clones). A free slot holds a stale card no area
+    /// lists.
+    cards: Arc<Vec<Card>>,
+    /// Bitmask of slots overridden in `ov` (0 when `ov` is empty).
+    ov_mask: u64,
+    /// Slot indices for the active `ov[..ov.len()]` entries, packed in one cache line.
+    ov_slots: [u16; OV_LIMIT],
+    /// Sparse per-slot mutations applied on top of a shared `cards` arena.
+    ov: Vec<Card>,
+    /// True if any playing card might have `ability.forced_selection == true`.
+    maybe_forced: bool,
     /// Each slot's area (`AreaId as u8`), or `FREE`.
-    home: Vec<u8>,
+    home: HomeVec,
     /// Free slots, the last freed last.
     free: Vec<u32>,
     /// Each area's cards in order, as slots (`AreaId` order).
-    lists: [Vec<u32>; 10],
-    /// By sort id: the slot of the area card with it, or `NO_SLOT`.
-    by_sort: Vec<u32>,
+    lists: [AreaList; 10],
+    /// By sort id: the slot of the area card with it, or `NO_SLOT` (copy-on-write).
+    by_sort: Arc<Vec<u32>>,
 }
 
 impl Clone for Areas {
     fn clone(&self) -> Self {
         Areas {
-            cards: self.cards.clone(),
+            cards: Arc::clone(&self.cards),
+            ov_mask: self.ov_mask,
+            ov_slots: self.ov_slots,
+            ov: if self.ov_mask == 0 {
+                Vec::new()
+            } else {
+                self.ov.clone()
+            },
+            maybe_forced: self.maybe_forced,
             home: self.home.clone(),
             free: self.free.clone(),
             lists: self.lists.clone(),
-            by_sort: self.by_sort.clone(),
+            by_sort: Arc::clone(&self.by_sort),
         }
     }
 
     /// Clones into the old allocations: copying a run into a game that held one allocates
     /// little.
     fn clone_from(&mut self, source: &Self) {
-        self.cards.clone_from(&source.cards);
+        if !Arc::ptr_eq(&self.cards, &source.cards) {
+            self.cards = Arc::clone(&source.cards);
+        }
+        self.ov_mask = source.ov_mask;
+        if source.ov_mask == 0 {
+            self.ov.clear();
+        } else {
+            let n = source.ov.len();
+            self.ov_slots[..n].copy_from_slice(&source.ov_slots[..n]);
+            self.ov.clone_from(&source.ov);
+        }
+        self.maybe_forced = source.maybe_forced;
         self.home.clone_from(&source.home);
         self.free.clone_from(&source.free);
         for (a, b) in self.lists.iter_mut().zip(&source.lists) {
             a.clone_from(b);
         }
-        self.by_sort.clone_from(&source.by_sort);
+        if !Arc::ptr_eq(&self.by_sort, &source.by_sort) {
+            self.by_sort = Arc::clone(&source.by_sort);
+        }
     }
 }
 
@@ -399,6 +962,9 @@ pub struct Detached(u32);
 pub struct Cards<'a> {
     slots: &'a [u32],
     arena: &'a [Card],
+    ov_mask: u64,
+    ov_slots: &'a [u16; OV_LIMIT],
+    ov: &'a [Card],
 }
 
 impl<'a> Cards<'a> {
@@ -407,6 +973,9 @@ impl<'a> Cards<'a> {
         Cards {
             slots: &IDENTITY[..cards.len()],
             arena: cards,
+            ov_mask: 0,
+            ov_slots: &EMPTY_OV_SLOTS,
+            ov: &[],
         }
     }
 
@@ -418,27 +987,43 @@ impl<'a> Cards<'a> {
         self.slots.is_empty()
     }
 
+    #[inline]
     pub fn get(self, i: usize) -> Option<&'a Card> {
-        self.slots.get(i).map(|&s| &self.arena[s as usize])
+        self.slots
+            .get(i)
+            .map(|&s| card_at_parts(self.arena, self.ov_mask, self.ov_slots, self.ov, s as usize))
     }
 
     /// Card `i` (panics past the end).
+    #[inline]
     pub fn at(self, i: usize) -> &'a Card {
-        &self.arena[self.slots[i] as usize]
+        card_at_parts(
+            self.arena,
+            self.ov_mask,
+            self.ov_slots,
+            self.ov,
+            self.slots[i] as usize,
+        )
     }
 
     pub fn first(self) -> Option<&'a Card> {
         self.get(0)
     }
 
+    #[inline]
     pub fn last(self) -> Option<&'a Card> {
-        self.slots.last().map(|&s| &self.arena[s as usize])
+        self.slots
+            .last()
+            .map(|&s| card_at_parts(self.arena, self.ov_mask, self.ov_slots, self.ov, s as usize))
     }
 
     pub fn iter(self) -> CardsIter<'a> {
         CardsIter {
             slots: self.slots.iter(),
             arena: self.arena,
+            ov_mask: self.ov_mask,
+            ov_slots: self.ov_slots,
+            ov: self.ov,
         }
     }
 
@@ -451,6 +1036,9 @@ impl<'a> Cards<'a> {
         Cards {
             slots: &self.slots[..n.min(self.slots.len())],
             arena: self.arena,
+            ov_mask: self.ov_mask,
+            ov_slots: self.ov_slots,
+            ov: self.ov,
         }
     }
 
@@ -498,6 +1086,9 @@ impl PartialEq for Cards<'_> {
 pub struct CardsIter<'a> {
     slots: std::slice::Iter<'a, u32>,
     arena: &'a [Card],
+    ov_mask: u64,
+    ov_slots: &'a [u16; OV_LIMIT],
+    ov: &'a [Card],
 }
 
 impl<'a> Iterator for CardsIter<'a> {
@@ -505,7 +1096,9 @@ impl<'a> Iterator for CardsIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a Card> {
-        self.slots.next().map(|&s| &self.arena[s as usize])
+        self.slots
+            .next()
+            .map(|&s| card_at_parts(self.arena, self.ov_mask, self.ov_slots, self.ov, s as usize))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -516,7 +1109,9 @@ impl<'a> Iterator for CardsIter<'a> {
 impl DoubleEndedIterator for CardsIter<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.slots.next_back().map(|&s| &self.arena[s as usize])
+        self.slots
+            .next_back()
+            .map(|&s| card_at_parts(self.arena, self.ov_mask, self.ov_slots, self.ov, s as usize))
     }
 }
 
@@ -618,17 +1213,112 @@ impl Areas {
         "pack_cards",
     ];
 
+    #[inline(always)]
+    fn card_at(&self, slot: usize) -> &Card {
+        card_at_parts(&self.cards, self.ov_mask, &self.ov_slots, &self.ov, slot)
+    }
+
+    /// Ensure `self.cards` is uniquely owned and has all sparse overrides flushed into it.
+    fn materialize_cards(&mut self) -> &mut Vec<Card> {
+        let cards = Arc::make_mut(&mut self.cards);
+        if self.ov_mask != 0 {
+            for (i, card) in self.ov.drain(..).enumerate() {
+                cards[self.ov_slots[i] as usize] = card;
+            }
+            self.ov_mask = 0;
+        }
+        cards
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn card_slot_mut_slow(&mut self, slot: usize) -> &mut Card {
+        if Arc::strong_count(&self.cards) == 1 {
+            let cards = self.materialize_cards();
+            return &mut cards[slot];
+        }
+        if slot >= u16::MAX as usize {
+            let cards = self.materialize_cards();
+            return &mut cards[slot];
+        }
+        let bit = ov_bit(slot);
+        let target = slot as u16;
+        let len = self.ov.len();
+        if self.ov_mask & bit != 0
+            && let Some(pos) = self.ov_slots[..len].iter().position(|&s| s == target)
+        {
+            return &mut self.ov[pos];
+        }
+        if len >= OV_LIMIT {
+            let cards = self.materialize_cards();
+            return &mut cards[slot];
+        }
+        let copy = self.cards[slot];
+        self.ov_slots[len] = target;
+        self.ov.push(copy);
+        self.ov_mask |= bit;
+        &mut self.ov[len]
+    }
+
+    #[inline]
+    fn card_slot_mut(&mut self, slot: usize) -> &mut Card {
+        if self.ov_mask == 0 && Arc::strong_count(&self.cards) == 1 {
+            return &mut Arc::make_mut(&mut self.cards)[slot];
+        }
+        self.card_slot_mut_slow(slot)
+    }
+
+    /// If `self.cards` is now uniquely owned, flush any sparse overrides back into it so
+    /// subsequent reads and clones take the zero-overlay fast path.
+    #[inline]
+    pub(crate) fn flush_if_unique(&mut self) {
+        if self.ov_mask != 0 && Arc::strong_count(&self.cards) == 1 {
+            let cards = Arc::make_mut(&mut self.cards);
+            for (i, card) in self.ov.drain(..).enumerate() {
+                cards[self.ov_slots[i] as usize] = card;
+            }
+            self.ov_mask = 0;
+        }
+    }
+
+    #[inline]
+    fn reserve_ov_for(&mut self, needed: usize) {
+        if self.ov.len() + needed <= OV_LIMIT {
+            if self.ov.is_empty() {
+                if self.ov.capacity() < needed {
+                    self.ov.reserve_exact(needed);
+                }
+            } else {
+                let extra = needed.saturating_sub(self.ov.capacity() - self.ov.len());
+                if extra > 0 {
+                    self.ov.reserve_exact(extra);
+                }
+            }
+        }
+    }
+
     pub fn get(&self, id: AreaId) -> Cards<'_> {
         Cards {
-            slots: &self.lists[id as usize],
+            slots: self.lists[id as usize].as_slice(),
             arena: &self.cards,
+            ov_mask: self.ov_mask,
+            ov_slots: &self.ov_slots,
+            ov: &self.ov,
         }
     }
 
     pub fn get_mut(&mut self, id: AreaId) -> CardsMut<'_> {
+        if matches!(
+            id,
+            AreaId::Deck | AreaId::Hand | AreaId::Discard | AreaId::Play
+        ) {
+            self.maybe_forced = true;
+        }
+        self.materialize_cards();
+        let arena = Arc::make_mut(&mut self.cards);
         CardsMut {
-            slots: &self.lists[id as usize],
-            arena: &mut self.cards,
+            slots: self.lists[id as usize].as_slice(),
+            arena,
         }
     }
 
@@ -641,17 +1331,25 @@ impl Areas {
     /// order doesn't matter. One sweep over the arena, however the cards are spread.
     pub fn unordered(&self, which: &[AreaId]) -> impl Iterator<Item = &Card> {
         let mask = which.iter().fold(0u16, |m, &a| m | 1 << a as u16);
-        self.cards
+        let cards = self.cards.as_slice();
+        let ov_mask = self.ov_mask;
+        let ov_slots = &self.ov_slots;
+        let ov = self.ov.as_slice();
+        self.home
+            .as_slice()
             .iter()
-            .zip(&self.home)
+            .enumerate()
             .filter(move |&(_, &h)| h != FREE && mask & (1 << h) != 0)
-            .map(|(c, _)| c)
+            .map(move |(slot, _)| card_at_parts(cards, ov_mask, ov_slots, ov, slot))
     }
 
     /// Every card in an area, in no particular order (the arena's), to change in place: for
     /// changes that don't depend on the order.
     pub fn for_each_card_mut(&mut self, mut f: impl FnMut(AreaId, &mut Card)) {
-        for (c, &h) in self.cards.iter_mut().zip(&self.home) {
+        self.maybe_forced = true;
+        self.materialize_cards();
+        let cards = Arc::make_mut(&mut self.cards);
+        for (c, &h) in cards.iter_mut().zip(self.home.as_slice()) {
             if h != FREE {
                 f(AreaId::ALL[h as usize], c);
             }
@@ -660,36 +1358,43 @@ impl Areas {
 
     /// Put `card` in a slot of area `id` (not yet in its list).
     fn alloc(&mut self, id: AreaId, card: Card) -> u32 {
+        if card.ability.forced_selection {
+            self.maybe_forced = true;
+        }
         let sort = card.sort_id as usize;
         let slot = match self.free.pop() {
             Some(s) => {
-                self.cards[s as usize] = card;
+                *self.card_slot_mut(s as usize) = card;
                 self.home[s as usize] = id as u8;
                 s
             }
             None => {
-                self.cards.push(card);
+                let cards = self.materialize_cards();
+                cards.push(card);
+                let idx = (cards.len() - 1) as u32;
                 self.home.push(id as u8);
-                (self.cards.len() - 1) as u32
+                idx
             }
         };
-        if sort >= self.by_sort.len() {
-            self.by_sort.resize(sort + 1, NO_SLOT);
+        let by_sort = Arc::make_mut(&mut self.by_sort);
+        if sort >= by_sort.len() {
+            by_sort.resize(sort + 1, NO_SLOT);
         }
         debug_assert_eq!(
-            self.by_sort[sort], NO_SLOT,
+            by_sort[sort], NO_SLOT,
             "two cards in the areas with sort id {sort}"
         );
-        self.by_sort[sort] = slot;
+        by_sort[sort] = slot;
         slot
     }
 
     /// Free `slot` (already out of its list) and return its card.
     fn release(&mut self, slot: u32) -> Card {
-        let card = self.cards[slot as usize];
+        let card = *self.card_at(slot as usize);
         self.home[slot as usize] = FREE;
         self.free.push(slot);
-        if let Some(s) = self.by_sort.get_mut(card.sort_id as usize)
+        let by_sort = Arc::make_mut(&mut self.by_sort);
+        if let Some(s) = by_sort.get_mut(card.sort_id as usize)
             && *s == slot
         {
             *s = NO_SLOT;
@@ -721,21 +1426,15 @@ impl Areas {
     pub fn set(&mut self, id: AreaId, cards: Vec<Card>) {
         if self.home.iter().all(|&h| h == FREE) {
             let n = cards.len();
-            self.cards = cards;
-            self.home.clear();
-            self.home.resize(n, id as u8);
-            self.free.clear();
-            for l in &mut self.lists {
-                l.clear();
-            }
-            self.lists[id as usize].extend(0..n as u32);
-            self.by_sort.clear();
-            let top = self.cards.iter().map(|c| c.sort_id as usize + 1).max();
+            self.maybe_forced = cards.iter().any(|c| c.ability.forced_selection);
+            self.ov_mask = 0;
+            self.ov.clear();
+            let top = cards.iter().map(|c| c.sort_id as usize + 1).max();
             // Room for the sort ids of the cards a run makes later.
-            self.by_sort.reserve(top.unwrap_or(0) + Ids::INLINE * 4);
-            self.by_sort.resize(top.unwrap_or(0), NO_SLOT);
-            for (slot, c) in self.cards.iter().enumerate() {
-                let s = &mut self.by_sort[c.sort_id as usize];
+            let mut by_sort = Vec::with_capacity(top.unwrap_or(0) + Ids::INLINE * 4);
+            by_sort.resize(top.unwrap_or(0), NO_SLOT);
+            for (slot, c) in cards.iter().enumerate() {
+                let s = &mut by_sort[c.sort_id as usize];
                 debug_assert_eq!(
                     *s, NO_SLOT,
                     "two cards in the areas with sort id {}",
@@ -743,6 +1442,15 @@ impl Areas {
                 );
                 *s = slot as u32;
             }
+            self.cards = Arc::new(cards);
+            self.home.clear();
+            self.home.resize(n, id as u8);
+            self.free.clear();
+            for l in &mut self.lists {
+                l.clear();
+            }
+            self.lists[id as usize].extend_iter(0..n as u32);
+            self.by_sort = Arc::new(by_sort);
             return;
         }
         self.clear(id);
@@ -753,24 +1461,34 @@ impl Areas {
 
     /// Take every card out of area `id`.
     pub fn clear(&mut self, id: AreaId) {
-        let list = std::mem::take(&mut self.lists[id as usize]);
-        for &slot in &list {
+        let mut list = std::mem::take(&mut self.lists[id as usize]);
+        for &slot in list.as_slice() {
             self.release(slot);
         }
-        let mut list = list;
         list.clear();
         self.lists[id as usize] = list;
     }
 
     /// Take every card out of every area.
     pub fn clear_all(&mut self) {
-        self.cards.clear();
+        self.ov_mask = 0;
+        self.ov.clear();
+        self.maybe_forced = false;
+        if let Some(cards) = Arc::get_mut(&mut self.cards) {
+            cards.clear();
+        } else {
+            self.cards = Arc::new(Vec::new());
+        }
         self.home.clear();
         self.free.clear();
         for l in &mut self.lists {
             l.clear();
         }
-        self.by_sort.clear();
+        if let Some(by_sort) = Arc::get_mut(&mut self.by_sort) {
+            by_sort.clear();
+        } else {
+            self.by_sort = Arc::new(Vec::new());
+        }
     }
 
     /// Swap cards `i` and `j` of area `id`.
@@ -805,20 +1523,23 @@ impl Areas {
         let mut old_hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
         let mut old_deck = std::mem::take(&mut self.lists[AreaId::Deck as usize]);
 
+        // Materialize so a board constructed by `debug_set_hand` (often cloned many times by a
+        // lookahead scorer) starts with `ov_mask == 0`.
+        self.materialize_cards();
+        let cards = Arc::make_mut(&mut self.cards);
         for &id in sort_ids {
-            let slot = self.slot_of(id).expect("validated slot");
+            let slot = self.by_sort[id as usize] as usize;
             if self.home[slot] == deck_id {
-                let c = &mut self.cards[slot];
+                let c = &mut cards[slot];
                 c.facing = Facing::Front;
                 c.wheel_flipped = false;
             }
             self.home[slot] = MARKED;
         }
-
         old_deck.retain(|&s| self.home[s as usize] != MARKED);
-        for &s in &old_hand {
+        for &s in old_hand.as_slice() {
             if self.home[s as usize] != MARKED {
-                let c = &mut self.cards[s as usize];
+                let c = &mut cards[s as usize];
                 c.facing = Facing::Back;
                 // Into the deck: the player's view loses track of it, as with any card there.
                 c.view_epoch = c.view_epoch.wrapping_add(1);
@@ -829,7 +1550,7 @@ impl Areas {
 
         old_hand.clear();
         for &id in sort_ids {
-            let slot = self.slot_of(id).expect("validated slot");
+            let slot = self.by_sort[id as usize] as usize;
             self.home[slot] = hand_id;
             old_hand.push(slot as u32);
         }
@@ -843,8 +1564,12 @@ impl Areas {
     pub fn retain(&mut self, id: AreaId, mut keep: impl FnMut(&Card) -> bool) {
         let mut list = std::mem::take(&mut self.lists[id as usize]);
         let mut dropped = Ids::from_slice(&[]);
+        let cards = self.cards.as_slice();
+        let ov_mask = self.ov_mask;
+        let ov_slots = &self.ov_slots;
+        let ov = self.ov.as_slice();
         list.retain(|&s| {
-            let k = keep(&self.cards[s as usize]);
+            let k = keep(card_at_parts(cards, ov_mask, ov_slots, ov, s as usize));
             if !k {
                 dropped.push(s);
             }
@@ -858,19 +1583,23 @@ impl Areas {
 
     /// Reorder area `id` so that position `k` holds the card that was at `order[k]`.
     pub fn reorder(&mut self, id: AreaId, order: &[usize]) {
-        permute(&mut self.lists[id as usize], order);
+        permute(self.lists[id as usize].as_mut_slice(), order);
     }
 
     /// Sort `Hand` in place for hands of up to 16 cards, matching `flow::sort_hand`'s exact
     /// one-card-prefix insertion rule (including equal-key ties) and finite-nominal check.
     pub(crate) fn sort_hand_small(&mut self, suit_sort: bool) {
-        let list = &mut self.lists[AreaId::Hand as usize];
+        let cards = self.cards.as_slice();
+        let ov_mask = self.ov_mask;
+        let ov_slots = &self.ov_slots;
+        let ov = self.ov.as_slice();
+        let list = self.lists[AreaId::Hand as usize].as_mut_slice();
         let n = list.len();
         debug_assert!((2..=16).contains(&n));
-        let cards = &self.cards;
         let mut pairs = [(0.0f64, 0u32); 16];
         for (p, &slot) in pairs[..n].iter_mut().zip(list.iter()) {
-            let key = cards[slot as usize].get_nominal(suit_sort);
+            let key =
+                card_at_parts(cards, ov_mask, ov_slots, ov, slot as usize).get_nominal(suit_sort);
             assert!(!key.is_nan(), "nominals are finite");
             *p = (key, slot);
         }
@@ -905,21 +1634,41 @@ impl Areas {
     /// updating `times_played` and `played_this_ante` in the same pass.
     pub(crate) fn play_from_hand_positions(&mut self, sorted_pos: &[usize]) {
         let mut hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
-        let play = &mut self.lists[AreaId::Play as usize];
-        play.reserve(sorted_pos.len());
+        let mut play = std::mem::take(&mut self.lists[AreaId::Play as usize]);
         let mut take_mask = 0u64;
-        for &pos in sorted_pos {
-            let slot = hand[pos];
-            let c = &mut self.cards[slot as usize];
-            if let Some(b) = c.base.as_mut() {
-                b.times_played += 1.0;
+        if self.ov_mask == 0
+            && let Some(cards) = Arc::get_mut(&mut self.cards)
+        {
+            for &pos in sorted_pos {
+                let slot = hand.as_slice()[pos];
+                let c = &mut cards[slot as usize];
+                if let Some(b) = c.base.as_mut() {
+                    b.times_played += 1.0;
+                }
+                c.ability.played_this_ante = true;
+                land(c, AreaId::Play, false);
+                self.home[slot as usize] = AreaId::Play as u8;
+                play.push(slot);
+                if pos < 64 {
+                    take_mask |= 1u64 << pos;
+                }
             }
-            c.ability.played_this_ante = true;
-            land(c, AreaId::Play, false);
-            self.home[slot as usize] = AreaId::Play as u8;
-            play.push(slot);
-            if pos < 64 {
-                take_mask |= 1u64 << pos;
+        } else {
+            // Reserve room for both the played cards and the upcoming drawn cards in one alloc.
+            self.reserve_ov_for(sorted_pos.len() * 2);
+            for &pos in sorted_pos {
+                let slot = hand.as_slice()[pos];
+                let c = self.card_slot_mut(slot as usize);
+                if let Some(b) = c.base.as_mut() {
+                    b.times_played += 1.0;
+                }
+                c.ability.played_this_ante = true;
+                land(c, AreaId::Play, false);
+                self.home[slot as usize] = AreaId::Play as u8;
+                play.push(slot);
+                if pos < 64 {
+                    take_mask |= 1u64 << pos;
+                }
             }
         }
         if hand.len() <= 64 {
@@ -942,21 +1691,32 @@ impl Areas {
             });
         }
         self.lists[AreaId::Hand as usize] = hand;
+        self.lists[AreaId::Play as usize] = play;
     }
 
     /// Move every card currently in `Play` to `Discard` in bulk (when none shattered/destroyed).
     pub(crate) fn discard_all_play(&mut self) {
         let mut play = std::mem::take(&mut self.lists[AreaId::Play as usize]);
-        for &slot in &play {
-            let c = &mut self.cards[slot as usize];
-            c.facing = Facing::Back;
-            self.home[slot as usize] = AreaId::Discard as u8;
+        if self.ov_mask == 0
+            && let Some(cards) = Arc::get_mut(&mut self.cards)
+        {
+            for &slot in play.as_slice() {
+                let c = &mut cards[slot as usize];
+                c.facing = Facing::Back;
+                self.home[slot as usize] = AreaId::Discard as u8;
+            }
+        } else {
+            for &slot in play.as_slice() {
+                let c = self.card_slot_mut(slot as usize);
+                c.facing = Facing::Back;
+                self.home[slot as usize] = AreaId::Discard as u8;
+            }
         }
         let discard = &mut self.lists[AreaId::Discard as usize];
         if discard.is_empty() {
             std::mem::swap(discard, &mut play);
         } else {
-            discard.extend_from_slice(&play);
+            discard.extend_from_slice(play.as_slice());
             play.clear();
         }
         self.lists[AreaId::Play as usize] = play;
@@ -969,33 +1729,60 @@ impl Areas {
         let count = count.min(n);
         if count > 0 {
             let start = n - count;
-            for &slot in deck[start..].iter().rev() {
-                let c = &mut self.cards[slot as usize];
-                land(c, AreaId::Hand, stay_flipped);
-                self.home[slot as usize] = AreaId::Hand as u8;
+            if self.ov_mask == 0
+                && let Some(cards) = Arc::get_mut(&mut self.cards)
+            {
+                for &slot in deck.as_slice()[start..].iter().rev() {
+                    let c = &mut cards[slot as usize];
+                    land(c, AreaId::Hand, stay_flipped);
+                    self.home[slot as usize] = AreaId::Hand as u8;
+                }
+            } else {
+                self.reserve_ov_for(count);
+                for &slot in deck.as_slice()[start..].iter().rev() {
+                    let c = self.card_slot_mut(slot as usize);
+                    land(c, AreaId::Hand, stay_flipped);
+                    self.home[slot as usize] = AreaId::Hand as u8;
+                }
             }
-            self.lists[AreaId::Hand as usize].extend(deck[start..].iter().rev().copied());
+            self.lists[AreaId::Hand as usize].extend_rev_slice(&deck.as_slice()[start..]);
             deck.truncate(start);
         }
         self.lists[AreaId::Deck as usize] = deck;
     }
 
-    /// Clear `ability.forced_selection` on every playing card, scanning read-only first.
+    /// Clear `ability.forced_selection` on every playing card.
     pub(crate) fn clear_forced_selection(&mut self) {
+        if !self.maybe_forced {
+            return;
+        }
         let mask = AreaId::PLAYING
             .iter()
             .fold(0u16, |m, &a| m | (1 << a as u16));
-        for (c, &h) in self.cards.iter_mut().zip(&self.home) {
-            if h != FREE && (mask & (1 << h)) != 0 && c.ability.forced_selection {
-                c.ability.forced_selection = false;
+        let mut to_clear = Ids::from_slice(&[]);
+        for (slot, &h) in self.home.as_slice().iter().enumerate() {
+            if h != FREE && (mask & (1 << h)) != 0 && self.card_at(slot).ability.forced_selection {
+                to_clear.push(slot as u32);
             }
         }
+        for slot in to_clear {
+            self.card_slot_mut(slot as usize).ability.forced_selection = false;
+        }
+        self.maybe_forced = false;
     }
 
     /// Sort area `id` stably by `cmp`.
     pub fn sort_by(&mut self, id: AreaId, mut cmp: impl FnMut(&Card, &Card) -> std::cmp::Ordering) {
-        let cards = &self.cards;
-        self.lists[id as usize].sort_by(|&a, &b| cmp(&cards[a as usize], &cards[b as usize]));
+        let cards = self.cards.as_slice();
+        let ov_mask = self.ov_mask;
+        let ov_slots = &self.ov_slots;
+        let ov = self.ov.as_slice();
+        self.lists[id as usize].as_mut_slice().sort_by(|&a, &b| {
+            cmp(
+                card_at_parts(cards, ov_mask, ov_slots, ov, a as usize),
+                card_at_parts(cards, ov_mask, ov_slots, ov, b as usize),
+            )
+        });
     }
 
     /// Move the card at position `from` of area `id` to position `to`, shifting the cards
@@ -1013,7 +1800,7 @@ impl Areas {
             return None;
         }
         let a = self.home[slot as usize] as usize;
-        let i = self.lists[a].iter().position(|&s| s == slot)?;
+        let i = self.lists[a].as_slice().iter().position(|&s| s == slot)?;
         Some((AreaId::ALL[a], i))
     }
 
@@ -1025,11 +1812,22 @@ impl Areas {
     }
 
     pub fn card(&self, sort_id: u32) -> Option<&Card> {
-        self.slot_of(sort_id).map(|s| &self.cards[s])
+        self.slot_of(sort_id).map(|s| self.card_at(s))
     }
 
     pub fn card_mut(&mut self, sort_id: u32) -> Option<&mut Card> {
-        self.slot_of(sort_id).map(|s| &mut self.cards[s])
+        let s = self.slot_of(sort_id)?;
+        let h = self.home[s];
+        if h <= AreaId::Play as u8 {
+            self.maybe_forced = true;
+        }
+        Some(self.card_slot_mut(s))
+    }
+
+    /// Mutable card access for internal engine mutations that never set `ability.forced_selection`.
+    pub(crate) fn card_mut_no_forced(&mut self, sort_id: u32) -> Option<&mut Card> {
+        let s = self.slot_of(sort_id)?;
+        Some(self.card_slot_mut(s))
     }
 
     /// The area of the card with this sort id.
@@ -1052,7 +1850,7 @@ impl Areas {
     /// [`Areas::attach`] puts it in an area (meanwhile no area holds it, and only
     /// [`Areas::detached`] finds it).
     pub fn detach(&mut self, id: AreaId, sort_id: Option<u32>) -> Option<Detached> {
-        let list = &self.lists[id as usize];
+        let list = self.lists[id as usize].as_slice();
         let index = match sort_id {
             Some(s) => {
                 let slot = self.slot_of(s)?;
@@ -1066,24 +1864,29 @@ impl Areas {
         };
         let slot = self.lists[id as usize].remove(index);
         self.home[slot as usize] = FREE;
-        self.by_sort[self.cards[slot as usize].sort_id as usize] = NO_SLOT;
+        let card_sort_id = self.card_at(slot as usize).sort_id as usize;
+        Arc::make_mut(&mut self.by_sort)[card_sort_id] = NO_SLOT;
         Some(Detached(slot))
     }
 
     /// A detached card.
     pub fn detached(&self, d: &Detached) -> &Card {
-        &self.cards[d.0 as usize]
+        self.card_at(d.0 as usize)
     }
 
     /// [`Areas::emplace`] for a detached card.
     pub fn attach(&mut self, id: AreaId, d: Detached, front: bool, stay_flipped: bool) {
         let slot = d.0;
-        let card = &mut self.cards[slot as usize];
+        let card = self.card_slot_mut(slot as usize);
         land(card, id, stay_flipped);
         let sort = card.sort_id as usize;
+        if card.ability.forced_selection {
+            self.maybe_forced = true;
+        }
         self.home[slot as usize] = id as u8;
-        debug_assert_eq!(self.by_sort[sort], NO_SLOT);
-        self.by_sort[sort] = slot;
+        let by_sort = Arc::make_mut(&mut self.by_sort);
+        debug_assert_eq!(by_sort[sort], NO_SLOT);
+        by_sort[sort] = slot;
         let list = &mut self.lists[id as usize];
         if front || id.kind() == AreaType::Deck {
             list.insert(0, slot);
@@ -1115,9 +1918,9 @@ impl Areas {
         }
         let list = &mut self.lists[id as usize];
         if id.kind() == AreaType::Deck {
-            list.splice(0..0, slots.into_iter().rev());
+            list.splice_front(slots.into_iter().rev());
         } else {
-            list.extend(slots);
+            list.extend_from_slice(&slots);
         }
         self.align(id);
     }
@@ -1139,6 +1942,7 @@ impl Areas {
         stay_flipped: bool,
     ) -> Ids {
         debug_assert_ne!(from, to);
+        let entering_playing = !AreaId::PLAYING.contains(&from) && AreaId::PLAYING.contains(&to);
         let mut src = std::mem::take(&mut self.lists[from as usize]);
         let n = src.len();
         if let Draw::Next(count) = draw {
@@ -1146,33 +1950,71 @@ impl Areas {
             let mut moved = Ids::from_slice(&[]);
             if matches!(from.kind(), AreaType::Deck | AreaType::Discard) {
                 let start = n - count;
-                for &slot in src[start..].iter().rev() {
-                    let c = &mut self.cards[slot as usize];
-                    moved.push(c.sort_id);
-                    land(c, to, stay_flipped);
-                    self.home[slot as usize] = to as u8;
+                if self.ov_mask == 0
+                    && let Some(cards) = Arc::get_mut(&mut self.cards)
+                {
+                    for &slot in src.as_slice()[start..].iter().rev() {
+                        let c = &mut cards[slot as usize];
+                        if entering_playing && c.ability.forced_selection {
+                            self.maybe_forced = true;
+                        }
+                        moved.push(c.sort_id);
+                        land(c, to, stay_flipped);
+                        self.home[slot as usize] = to as u8;
+                    }
+                } else {
+                    self.reserve_ov_for(count);
+                    for &slot in src.as_slice()[start..].iter().rev() {
+                        let c = self.card_slot_mut(slot as usize);
+                        let forced = c.ability.forced_selection;
+                        moved.push(c.sort_id);
+                        land(c, to, stay_flipped);
+                        if entering_playing && forced {
+                            self.maybe_forced = true;
+                        }
+                        self.home[slot as usize] = to as u8;
+                    }
                 }
                 let dst = &mut self.lists[to as usize];
                 if to.kind() == AreaType::Deck {
-                    dst.splice(0..0, src[start..].iter().copied());
+                    dst.splice_front(src.as_slice()[start..].iter().copied());
                 } else {
-                    dst.extend(src[start..].iter().rev().copied());
+                    dst.extend_rev_slice(&src.as_slice()[start..]);
                 }
                 src.truncate(start);
             } else {
-                for &slot in &src[..count] {
-                    let c = &mut self.cards[slot as usize];
-                    moved.push(c.sort_id);
-                    land(c, to, stay_flipped);
-                    self.home[slot as usize] = to as u8;
+                if self.ov_mask == 0
+                    && let Some(cards) = Arc::get_mut(&mut self.cards)
+                {
+                    for &slot in &src.as_slice()[..count] {
+                        let c = &mut cards[slot as usize];
+                        if entering_playing && c.ability.forced_selection {
+                            self.maybe_forced = true;
+                        }
+                        moved.push(c.sort_id);
+                        land(c, to, stay_flipped);
+                        self.home[slot as usize] = to as u8;
+                    }
+                } else {
+                    self.reserve_ov_for(count);
+                    for &slot in &src.as_slice()[..count] {
+                        let c = self.card_slot_mut(slot as usize);
+                        let forced = c.ability.forced_selection;
+                        moved.push(c.sort_id);
+                        land(c, to, stay_flipped);
+                        if entering_playing && forced {
+                            self.maybe_forced = true;
+                        }
+                        self.home[slot as usize] = to as u8;
+                    }
                 }
                 let dst = &mut self.lists[to as usize];
                 if to.kind() == AreaType::Deck {
-                    dst.splice(0..0, src[..count].iter().rev().copied());
+                    dst.splice_front(src.as_slice()[..count].iter().rev().copied());
                 } else {
-                    dst.extend_from_slice(&src[..count]);
+                    dst.extend_from_slice(&src.as_slice()[..count]);
                 }
-                src.drain(..count);
+                src.drain_front(count);
             }
             self.lists[from as usize] = src;
             self.align(to);
@@ -1185,9 +2027,10 @@ impl Areas {
             let mut taken = 0u64;
             match draw {
                 Draw::Cards(ids) => {
+                    let slice = src.as_slice();
                     for &id in ids {
                         if let Some(slot) = self.slot_of(id)
-                            && let Some(p) = src.iter().position(|&s| s as usize == slot)
+                            && let Some(p) = slice.iter().position(|&s| s as usize == slot)
                             && (taken & (1u64 << p)) == 0
                         {
                             taken |= 1u64 << p;
@@ -1197,18 +2040,38 @@ impl Areas {
                 }
                 Draw::Next(_) => unreachable!(),
             }
-            for &p in &order {
-                let slot = src[p as usize];
-                let c = &mut self.cards[slot as usize];
-                moved.push(c.sort_id);
-                land(c, to, stay_flipped);
-                self.home[slot as usize] = to as u8;
+            if self.ov_mask == 0
+                && let Some(cards) = Arc::get_mut(&mut self.cards)
+            {
+                for &p in &order {
+                    let slot = src.as_slice()[p as usize];
+                    let c = &mut cards[slot as usize];
+                    if entering_playing && c.ability.forced_selection {
+                        self.maybe_forced = true;
+                    }
+                    moved.push(c.sort_id);
+                    land(c, to, stay_flipped);
+                    self.home[slot as usize] = to as u8;
+                }
+            } else {
+                self.reserve_ov_for(order.len());
+                for &p in &order {
+                    let slot = src.as_slice()[p as usize];
+                    let c = self.card_slot_mut(slot as usize);
+                    let forced = c.ability.forced_selection;
+                    moved.push(c.sort_id);
+                    land(c, to, stay_flipped);
+                    if entering_playing && forced {
+                        self.maybe_forced = true;
+                    }
+                    self.home[slot as usize] = to as u8;
+                }
             }
             let dst = &mut self.lists[to as usize];
             if to.kind() == AreaType::Deck {
-                dst.splice(0..0, order.iter().rev().map(|&p| src[p as usize]));
+                dst.splice_front(order.iter().rev().map(|&p| src.as_slice()[p as usize]));
             } else {
-                dst.extend(order.iter().map(|&p| src[p as usize]));
+                dst.extend_iter(order.iter().map(|&p| src.as_slice()[p as usize]));
             }
             if order.len() == n {
                 src.clear();
@@ -1234,10 +2097,11 @@ impl Areas {
         };
         match draw {
             Draw::Cards(ids) => {
+                let slice = src.as_slice();
                 for &id in ids {
                     // `remove_card(card)` finds nothing for a card that already moved.
                     if let Some(slot) = self.slot_of(id)
-                        && let Some(p) = src.iter().position(|&s| s as usize == slot)
+                        && let Some(p) = slice.iter().position(|&s| s as usize == slot)
                         && !taken[p]
                     {
                         taken[p] = true;
@@ -1247,19 +2111,39 @@ impl Areas {
             }
             Draw::Next(_) => unreachable!(),
         }
-        for &p in &order {
-            let slot = src[p as usize];
-            let c = &mut self.cards[slot as usize];
-            moved.push(c.sort_id);
-            land(c, to, stay_flipped);
-            self.home[slot as usize] = to as u8;
+        if self.ov_mask == 0
+            && let Some(cards) = Arc::get_mut(&mut self.cards)
+        {
+            for &p in &order {
+                let slot = src.as_slice()[p as usize];
+                let c = &mut cards[slot as usize];
+                if entering_playing && c.ability.forced_selection {
+                    self.maybe_forced = true;
+                }
+                moved.push(c.sort_id);
+                land(c, to, stay_flipped);
+                self.home[slot as usize] = to as u8;
+            }
+        } else {
+            self.reserve_ov_for(order.len());
+            for &p in &order {
+                let slot = src.as_slice()[p as usize];
+                let c = self.card_slot_mut(slot as usize);
+                let forced = c.ability.forced_selection;
+                moved.push(c.sort_id);
+                land(c, to, stay_flipped);
+                if entering_playing && forced {
+                    self.maybe_forced = true;
+                }
+                self.home[slot as usize] = to as u8;
+            }
         }
         let dst = &mut self.lists[to as usize];
         if to.kind() == AreaType::Deck {
             // Each card goes in front of the ones before it.
-            dst.splice(0..0, order.iter().rev().map(|&p| src[p as usize]));
+            dst.splice_front(order.iter().rev().map(|&p| src.as_slice()[p as usize]));
         } else {
-            dst.extend(order.iter().map(|&p| src[p as usize]));
+            dst.extend_iter(order.iter().map(|&p| src.as_slice()[p as usize]));
         }
         if order.len() == n {
             src.clear();
@@ -1278,7 +2162,7 @@ impl Areas {
     /// `CardArea:remove_card(card)` (cardarea.lua:66-92): the given card, or the area's next
     /// card (the last one of a deck or discard pile, else the first).
     pub fn remove_card(&mut self, id: AreaId, sort_id: Option<u32>) -> Option<Card> {
-        let list = &self.lists[id as usize];
+        let list = self.lists[id as usize].as_slice();
         let index = match sort_id {
             Some(s) => {
                 let slot = self.slot_of(s)?;
@@ -1297,13 +2181,16 @@ impl Areas {
     /// the index everywhere except that pinned jokers sit leftmost, newest first (line 528).
     pub fn align(&mut self, id: AreaId) {
         if id.kind() == AreaType::Joker && self.get(id).iter().any(|c| c.pinned) {
-            let cards = &self.cards;
-            let list = &mut self.lists[id as usize];
+            let cards = self.cards.as_slice();
+            let ov_mask = self.ov_mask;
+            let ov_slots = &self.ov_slots;
+            let ov = self.ov.as_slice();
+            let list = self.lists[id as usize].as_mut_slice();
             let mut keyed: Vec<((bool, i64, usize), u32)> = list
                 .iter()
                 .enumerate()
                 .map(|(k, &s)| {
-                    let c = &cards[s as usize];
+                    let c = card_at_parts(cards, ov_mask, ov_slots, ov, s as usize);
                     let key = if c.pinned {
                         (false, -i64::from(c.sort_id), k)
                     } else {
@@ -1323,11 +2210,16 @@ impl Areas {
     /// The next frame's `align_cards` puts pinned jokers back in front (cardarea.lua:528; G200).
     pub fn shuffle(&mut self, id: AreaId, rng: &mut Rng, key: &str) {
         let seed = rng.seed(key);
-        let cards = &self.cards;
-        let list = &mut self.lists[id as usize];
+        let cards = self.cards.as_slice();
+        let ov_mask = self.ov_mask;
+        let ov_slots = &self.ov_slots;
+        let ov = self.ov.as_slice();
+        let list = self.lists[id as usize].as_mut_slice();
         // pseudoshuffle sorts by sort_id first when the entries carry one (misc_functions.lua),
         // then swaps.
-        if !list.is_sorted_by_key(|&s| cards[s as usize].sort_id) {
+        if !list
+            .is_sorted_by_key(|&s| card_at_parts(cards, ov_mask, ov_slots, ov, s as usize).sort_id)
+        {
             // Sort ids are unique, so any sort gives the stable sort's order. The sort runs on
             // (sort id, slot) words, away from the cards.
             let mut keyed_inline = [0u64; 256];
@@ -1339,7 +2231,9 @@ impl Areas {
                 &mut keyed_spill
             };
             for (k, &s) in keyed.iter_mut().zip(list.iter()) {
-                *k = (u64::from(cards[s as usize].sort_id) << 32) | u64::from(s);
+                *k = (u64::from(card_at_parts(cards, ov_mask, ov_slots, ov, s as usize).sort_id)
+                    << 32)
+                    | u64::from(s);
             }
             keyed.sort_unstable();
             for (s, &k) in list.iter_mut().zip(keyed.iter()) {
@@ -1441,13 +2335,13 @@ mod tests {
         fn check(&self) {
             let mut listed = vec![false; self.cards.len()];
             for (a, list) in self.lists.iter().enumerate() {
-                for &s in list {
+                for &s in list.as_slice() {
                     assert!(
                         !std::mem::replace(&mut listed[s as usize], true),
                         "slot {s} twice"
                     );
                     assert_eq!(self.home[s as usize] as usize, a);
-                    assert_eq!(self.by_sort[self.cards[s as usize].sort_id as usize], s);
+                    assert_eq!(self.by_sort[self.card_at(s as usize).sort_id as usize], s);
                 }
             }
             for (s, &l) in listed.iter().enumerate() {
@@ -1641,7 +2535,69 @@ mod tests {
     }
 
     #[test]
-    fn sort_hand_small_preserves_prefix_tie_rule() {
+    fn cow_overlay_high_slots_overflow_and_forced_selection() {
+        // Build an arena with 70 cards (> 63 to exercise OV_HIGH bit 63).
+        let mut base = Areas::default();
+        let deck: Vec<Card> = (1..=70).map(|id| card(id, Facing::Back)).collect();
+        base.set(AreaId::Deck, deck);
+        base.check();
+
+        // Clone to share `cards`, then mutate slot 64 (OV_HIGH) and verify slot 65 stays untouched.
+        let mut shared = base.clone();
+        shared.card_mut(65).unwrap().ability.bonus = 42.0; // slot 64
+        assert_eq!(shared.card(65).unwrap().ability.bonus, 42.0);
+        assert_eq!(shared.card(66).unwrap().ability.bonus, 0.0); // slot 65 shares OV_HIGH bit!
+        assert_eq!(base.card(65).unwrap().ability.bonus, 0.0);
+        shared.check();
+
+        // Mutate > OV_LIMIT cards on a shared clone to trigger materialization cleanly.
+        let mut overflow = base.clone();
+        for id in 1..=(OV_LIMIT as u32 + 5) {
+            overflow.card_mut_no_forced(id).unwrap().ability.bonus = f64::from(id);
+        }
+        assert_eq!(overflow.ov_mask, 0);
+        for id in 1..=(OV_LIMIT as u32 + 5) {
+            assert_eq!(overflow.card(id).unwrap().ability.bonus, f64::from(id));
+            assert_eq!(base.card(id).unwrap().ability.bonus, 0.0);
+        }
+        overflow.check();
+
+        // `maybe_forced` must still clear forced_selection set through `hand_mut()` or `card_mut()`.
+        let mut forced = base.clone();
+        forced.draw_deck_to_hand_fast(8, false);
+        forced.clear_forced_selection();
+        assert!(!forced.maybe_forced);
+        forced.hand_mut()[0].ability.forced_selection = true;
+        assert!(forced.maybe_forced);
+        forced.clear_forced_selection();
+        assert!(forced.hand().iter().all(|c| !c.ability.forced_selection));
+        assert!(!forced.maybe_forced);
+
+        // `flush_if_unique` flushes overlays once the other clone is dropped.
+        let mut alone = base.clone();
+        alone.card_mut_no_forced(1).unwrap().ability.bonus = 99.0;
+        assert_ne!(alone.ov_mask, 0);
+        drop(base);
+        drop(shared);
+        alone.flush_if_unique();
+        assert_eq!(alone.ov_mask, 0);
+        assert_eq!(alone.card(1).unwrap().ability.bonus, 99.0);
+        alone.check();
+
+        // Moving a forced card from a non-playing area (`PackCards`) into `Hand` must mark
+        // `maybe_forced` so `clear_forced_selection` clears it.
+        let mut moved = Areas::default();
+        moved.push(AreaId::PackCards, card(1, Facing::Front));
+        assert!(!moved.maybe_forced);
+        moved.pack_cards_mut()[0].ability.forced_selection = true;
+        moved.draw_cards(AreaId::PackCards, AreaId::Hand, Draw::Next(1));
+        assert!(moved.maybe_forced);
+        moved.clear_forced_selection();
+        assert!(!moved.hand()[0].ability.forced_selection);
+        assert!(!moved.maybe_forced);
+
+        // `sort_hand_small` must preserve the original 1-card prefix tie-breaking rule:
+        // two cards with identical rounded nominals place the second card first.
         let mut tied = Areas::default();
         let mut c1 = card(1, Facing::Front);
         let mut c2 = card(2, Facing::Front);
