@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use crate::action::Action;
 use crate::area::AreaId;
-use crate::card::{EditionKind, Facing, Seal};
+use crate::card::{EditionKind, Seal};
 use crate::game::{Game, LuaState, StepError};
 use crate::rng::RollBound;
 use crate::state::{BlindSlot, Phase};
@@ -321,42 +321,32 @@ impl Game {
                 self.gs.phase.name()
             )));
         }
-        let hand = self.gs.areas.hand().to_vec();
-        let deck = self.gs.areas.deck().to_vec();
-        let mut new_hand = Vec::with_capacity(sort_ids.len());
-        for (i, &id) in sort_ids.iter().enumerate() {
-            if sort_ids[..i].contains(&id) {
-                return Err(StepError::Illegal(format!("card {id} is given twice")));
-            }
-            let card = if let Some(c) = hand.iter().find(|c| c.sort_id == id) {
-                *c
-            } else if let Some(c) = deck.iter().find(|c| c.sort_id == id) {
-                let mut c = *c;
-                c.facing = Facing::Front;
-                c.wheel_flipped = false;
-                c
-            } else {
-                return Err(StepError::Illegal(format!(
-                    "card {id} is not in the hand or the deck"
-                )));
-            };
-            new_hand.push(card);
+        let had_highlights = !self.rt.highlighted.is_empty();
+        let any_old_forced = self
+            .gs
+            .areas
+            .hand()
+            .iter()
+            .any(|c| c.ability.forced_selection);
+        let was_forced = if had_highlights && any_old_forced {
+            self.forced_cards()
+        } else {
+            Vec::new()
+        };
+        self.gs
+            .areas
+            .set_hand_from_deck(sort_ids)
+            .map_err(StepError::Illegal)?;
+        if had_highlights
+            || self
+                .gs
+                .areas
+                .hand()
+                .iter()
+                .any(|c| c.ability.forced_selection)
+        {
+            self.refresh_highlights(&was_forced);
         }
-        let taken = |c: &&crate::card::Card| sort_ids.contains(&c.sort_id);
-        let mut new_deck: Vec<_> = deck.iter().filter(|c| !taken(c)).copied().collect();
-        new_deck.extend(hand.iter().filter(|c| !taken(c)).map(|c| {
-            let mut c = *c;
-            c.facing = Facing::Back;
-            // Into the deck: the player's view loses track of it, as with any card there.
-            c.view_epoch = c.view_epoch.wrapping_add(1);
-            c
-        }));
-        let was_forced = self.forced_cards();
-        // Empty the deck first: a card is in one area at a time.
-        self.gs.areas.clear(AreaId::Deck);
-        self.gs.areas.set(AreaId::Hand, new_hand);
-        self.gs.areas.set(AreaId::Deck, new_deck);
-        self.refresh_highlights(&was_forced);
         self.load_card_passes();
         Ok(())
     }
@@ -494,6 +484,7 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card::Facing;
     use crate::run::RunSpec;
 
     fn run(seed: &str) -> Game {
