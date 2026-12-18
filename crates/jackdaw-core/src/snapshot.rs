@@ -82,6 +82,10 @@ pub(crate) fn opt_num(x: Option<f64>) -> Value {
 }
 
 pub(crate) fn as_num(v: &Value, path: &str) -> Result<f64> {
+    as_num_at(v, Path::Str(path))
+}
+
+fn as_num_at(v: &Value, path: Path<'_>) -> Result<f64> {
     if let Some(x) = v.as_f64() {
         return Ok(x);
     }
@@ -100,86 +104,141 @@ pub(crate) fn as_num(v: &Value, path: &str) -> Result<f64> {
 // Reading helpers
 // ---------------------------------------------------------------------------
 
-/// A JSON object whose keys must all be consumed.
-struct Obj<'a> {
-    map: &'a Map<String, Value>,
-    path: String,
-    seen: BTreeSet<&'a str>,
+/// Lazy JSON path for snapshot import error messages: zero heap allocations on the happy path.
+#[derive(Clone, Copy)]
+enum Path<'a> {
+    Str(&'a str),
+    Field(&'a Path<'a>, &'a str),
+    Index(&'a Path<'a>, usize),
 }
 
-impl<'a> Obj<'a> {
-    fn new(v: &'a Value, path: &str) -> Result<Obj<'a>> {
+impl std::fmt::Display for Path<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Path::Str(s) => f.write_str(s),
+            Path::Field(parent, key) => write!(f, "{parent}.{key}"),
+            Path::Index(parent, i) => write!(f, "{parent}[{i}]"),
+        }
+    }
+}
+
+const OBJ_SEEN_INLINE: usize = 48;
+
+/// A JSON object whose keys must all be consumed.
+struct Obj<'a, 'p> {
+    map: &'a Map<String, Value>,
+    path: Path<'p>,
+    seen_inline: [&'a str; OBJ_SEEN_INLINE],
+    seen_len: usize,
+    seen_spill: Option<BTreeSet<&'a str>>,
+    /// Distinct keys seen that exist in `map` (including keys mapped to `null`).
+    seen_present: usize,
+}
+
+impl<'a, 'p> Obj<'a, 'p> {
+    fn new(v: &'a Value, path: &'p str) -> Result<Obj<'a, 'p>> {
+        Self::at(v, Path::Str(path))
+    }
+
+    fn at(v: &'a Value, path: Path<'p>) -> Result<Obj<'a, 'p>> {
         match v.as_object() {
             Some(map) => Ok(Obj {
                 map,
-                path: path.to_owned(),
-                seen: BTreeSet::new(),
+                path,
+                seen_inline: [""; OBJ_SEEN_INLINE],
+                seen_len: 0,
+                seen_spill: None,
+                seen_present: 0,
             }),
             None => err(format!("{path}: expected an object, got {v}")),
         }
     }
 
+    fn has_seen(&self, key: &str) -> bool {
+        self.seen_inline[..self.seen_len].contains(&key)
+            || self.seen_spill.as_ref().is_some_and(|s| s.contains(key))
+    }
+
+    fn mark_seen(&mut self, key: &'a str, present: bool) {
+        if self.has_seen(key) {
+            return;
+        }
+        if self.seen_len < OBJ_SEEN_INLINE {
+            self.seen_inline[self.seen_len] = key;
+            self.seen_len += 1;
+        } else {
+            self.seen_spill
+                .get_or_insert_with(BTreeSet::new)
+                .insert(key);
+        }
+        if present {
+            self.seen_present += 1;
+        }
+    }
+
     fn field(&mut self, key: &'a str) -> Result<&'a Value> {
-        self.seen.insert(key);
-        self.map
-            .get(key)
-            .ok_or_else(|| SnapshotError(format!("{}: missing key {key:?}", self.path)))
+        let entry = self.map.get(key);
+        self.mark_seen(key, entry.is_some());
+        entry.ok_or_else(|| SnapshotError(format!("{}: missing key {key:?}", self.path)))
     }
 
     fn opt(&mut self, key: &'a str) -> Option<&'a Value> {
-        self.seen.insert(key);
-        self.map.get(key).filter(|v| !v.is_null())
-    }
-
-    fn sub(&self, key: &str) -> String {
-        format!("{}.{key}", self.path)
+        let entry = self.map.get(key);
+        self.mark_seen(key, entry.is_some());
+        entry.filter(|v| !v.is_null())
     }
 
     fn num(&mut self, key: &'a str) -> Result<f64> {
-        let p = self.sub(key);
-        as_num(self.field(key)?, &p)
+        let path = self.path;
+        let v = self.field(key)?;
+        as_num_at(v, Path::Field(&path, key))
     }
 
     fn opt_num(&mut self, key: &'a str) -> Result<Option<f64>> {
-        let p = self.sub(key);
-        self.opt(key).map(|v| as_num(v, &p)).transpose()
+        let path = self.path;
+        match self.opt(key) {
+            None => Ok(None),
+            Some(v) => as_num_at(v, Path::Field(&path, key)).map(Some),
+        }
     }
 
     fn bool(&mut self, key: &'a str) -> Result<bool> {
-        let p = self.sub(key);
-        self.field(key)?
-            .as_bool()
-            .ok_or_else(|| SnapshotError(format!("{p}: expected a boolean")))
+        let path = self.path;
+        self.field(key)?.as_bool().ok_or_else(|| {
+            SnapshotError(format!("{}: expected a boolean", Path::Field(&path, key)))
+        })
     }
 
     fn str(&mut self, key: &'a str) -> Result<&'a str> {
-        let p = self.sub(key);
+        let path = self.path;
         self.field(key)?
             .as_str()
-            .ok_or_else(|| SnapshotError(format!("{p}: expected a string")))
+            .ok_or_else(|| SnapshotError(format!("{}: expected a string", Path::Field(&path, key))))
     }
 
     fn opt_str(&mut self, key: &'a str) -> Result<Option<&'a str>> {
-        let p = self.sub(key);
+        let path = self.path;
         match self.opt(key) {
             None => Ok(None),
-            Some(v) => v
-                .as_str()
-                .map(Some)
-                .ok_or_else(|| SnapshotError(format!("{p}: expected a string"))),
+            Some(v) => v.as_str().map(Some).ok_or_else(|| {
+                SnapshotError(format!("{}: expected a string", Path::Field(&path, key)))
+            }),
         }
     }
 
     fn arr(&mut self, key: &'a str) -> Result<&'a Vec<Value>> {
-        let p = self.sub(key);
+        let path = self.path;
         self.field(key)?
             .as_array()
-            .ok_or_else(|| SnapshotError(format!("{p}: expected an array")))
+            .ok_or_else(|| SnapshotError(format!("{}: expected an array", Path::Field(&path, key))))
     }
 
     fn done(self) -> Result<()> {
+        if self.seen_present == self.map.len() {
+            return Ok(());
+        }
         for k in self.map.keys() {
-            if !self.seen.contains(k.as_str()) {
+            if !self.has_seen(k.as_str()) {
                 return err(format!("{}: unknown key {k:?}", self.path));
             }
         }
@@ -187,31 +246,31 @@ impl<'a> Obj<'a> {
     }
 }
 
-fn center(key: &str, path: &str) -> Result<CenterId> {
+fn center(key: &str, path: impl std::fmt::Display) -> Result<CenterId> {
     center_by_key(key).ok_or_else(|| SnapshotError(format!("{path}: unknown center {key:?}")))
 }
 
-fn blind(key: &str, path: &str) -> Result<BlindId> {
+fn blind(key: &str, path: impl std::fmt::Display) -> Result<BlindId> {
     blind_by_key(key).ok_or_else(|| SnapshotError(format!("{path}: unknown blind {key:?}")))
 }
 
-fn tag(key: &str, path: &str) -> Result<TagId> {
+fn tag(key: &str, path: impl std::fmt::Display) -> Result<TagId> {
     tag_by_key(key).ok_or_else(|| SnapshotError(format!("{path}: unknown tag {key:?}")))
 }
 
-fn hand_type(name: &str, path: &str) -> Result<HandType> {
+fn hand_type(name: &str, path: impl std::fmt::Display) -> Result<HandType> {
     HandType::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown hand {name:?}")))
 }
 
-fn suit(name: &str, path: &str) -> Result<Suit> {
+fn suit(name: &str, path: impl std::fmt::Display) -> Result<Suit> {
     Suit::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown suit {name:?}")))
 }
 
-fn rank(name: &str, path: &str) -> Result<Rank> {
+fn rank(name: &str, path: impl std::fmt::Display) -> Result<Rank> {
     Rank::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown rank {name:?}")))
 }
 
-fn phase(name: &str, path: &str) -> Result<Phase> {
+fn phase(name: &str, path: impl std::fmt::Display) -> Result<Phase> {
     Phase::from_name(name).ok_or_else(|| SnapshotError(format!("{path}: unknown phase {name:?}")))
 }
 
@@ -278,20 +337,19 @@ fn static_str(own: Option<&ExtraVal>, s: &str) -> &'static &'static str {
 
 /// `ability.extra` from a snapshot, checked against the center's config shape (the game never
 /// adds keys to it, so the keys come from the center).
-fn extra_from(v: Option<&Value>, center: CenterId, path: &str) -> Result<Extra> {
-    let base = Extra::from_config(center.get().config("extra"));
+fn extra_from(v: Option<&Value>, center: CenterId, path: Path<'_>) -> Result<Extra> {
     let Some(v) = v else {
         return Ok(Extra::Nil);
     };
     match v {
-        Value::String(s) => match base {
+        Value::String(s) => match Extra::from_config(center.get().config("extra")) {
             Extra::Str(st) if st == s.as_str() => Ok(Extra::Str(st)),
             _ => err(format!(
                 "{path}: string extra {s:?} differs from the center's"
             )),
         },
         Value::Object(map) if !map.contains_key("$f") => {
-            let Extra::Table(mut table) = base else {
+            let Extra::Table(mut table) = Extra::from_config(center.get().config("extra")) else {
                 return err(format!("{path}: table extra on a center without one"));
             };
             let mut keys: Vec<&str> = table.entries().map(|(k, _)| k).collect();
@@ -304,17 +362,17 @@ fn extra_from(v: Option<&Value>, center: CenterId, path: &str) -> Result<Extra> 
                 ));
             }
             for (k, val) in map {
-                let p = format!("{path}.{k}");
+                let p = Path::Field(&path, k);
                 let ev = match val {
                     Value::String(s) => ExtraVal::Str(static_str(table.get(k), s)),
                     Value::Bool(b) => ExtraVal::Bool(*b),
-                    other => ExtraVal::Num(as_num(other, &p)?),
+                    other => ExtraVal::Num(as_num_at(other, p)?),
                 };
                 table.set(k, ev);
             }
             Ok(Extra::Table(table))
         }
-        other => Ok(Extra::Num(as_num(other, path)?)),
+        other => Ok(Extra::Num(as_num_at(other, path)?)),
     }
 }
 
@@ -378,7 +436,11 @@ pub(crate) fn ability_json(c: &Card) -> Value {
 }
 
 pub(crate) fn ability_from(v: &Value, center: CenterId, path: &str) -> Result<Ability> {
-    let mut o = Obj::new(v, path)?;
+    ability_from_at(v, center, Path::Str(path))
+}
+
+fn ability_from_at(v: &Value, center: CenterId, path: Path<'_>) -> Result<Ability> {
+    let mut o = Obj::at(v, path)?;
     let mut a = Ability {
         mult: o.num("mult")?,
         h_mult: o.num("h_mult")?,
@@ -396,8 +458,7 @@ pub(crate) fn ability_from(v: &Value, center: CenterId, path: &str) -> Result<Ab
         hands_played_at_create: o.num("hands_played_at_create")?,
         ..Ability::default()
     };
-    let p = o.sub("extra");
-    a.extra = extra_from(o.opt("extra"), center, &p)?;
+    a.extra = extra_from(o.opt("extra"), center, Path::Field(&path, "extra"))?;
     a.forced_selection = match o.opt("forced_selection") {
         None => false,
         Some(Value::Bool(true)) => true,
@@ -408,10 +469,9 @@ pub(crate) fn ability_from(v: &Value, center: CenterId, path: &str) -> Result<Ab
     a.yorick_discards = o.opt_num("yorick_discards")?.into();
     a.burnt_hand = o.opt_num("burnt_hand")?.into();
     a.loyalty_remaining = o.opt_num("loyalty_remaining")?.into();
-    let p = o.sub("to_do_poker_hand");
     a.to_do_poker_hand = o
         .opt_str("to_do_poker_hand")?
-        .map(|h| hand_type(h, &p))
+        .map(|h| hand_type(h, Path::Field(&path, "to_do_poker_hand")))
         .transpose()?;
     a.couponed = o.opt("couponed").and_then(Value::as_bool).unwrap_or(false);
     a.played_this_ante = o
@@ -449,9 +509,9 @@ fn edition_json(e: &Option<Edition>) -> Value {
     Value::Object(m)
 }
 
-fn edition_from(v: Option<&Value>, path: &str) -> Result<Option<Edition>> {
+fn edition_from(v: Option<&Value>, path: Path<'_>) -> Result<Option<Edition>> {
     let Some(v) = v else { return Ok(None) };
-    let mut o = Obj::new(v, path)?;
+    let mut o = Obj::at(v, path)?;
     let kind_name = o.str("type")?;
     let kind = EditionKind::from_name(kind_name)
         .ok_or_else(|| SnapshotError(format!("{path}: unknown edition {kind_name:?}")))?;
@@ -526,21 +586,24 @@ fn card_json_with(c: &Card, force_front: bool) -> Value {
 
 /// A card from a snapshot object.
 pub fn card_from(v: &Value, path: &str) -> Result<Card> {
-    let mut o = Obj::new(v, path)?;
+    card_from_at(v, Path::Str(path))
+}
+
+fn card_from_at(v: &Value, path: Path<'_>) -> Result<Card> {
+    let mut o = Obj::at(v, path)?;
     let sort_id = o.num("sort_id")? as u32;
-    let p = o.sub("center");
-    let center = center(o.str("center")?, &p)?;
+    let center = center(o.str("center")?, Path::Field(&path, "center"))?;
     let front = o.opt_str("front")?;
     let base = match o.opt("base") {
         None => None,
         Some(bv) => {
-            let bp = o.sub("base");
-            let mut b = Obj::new(bv, &bp)?;
-            let s = suit(b.str("suit")?, &bp)?;
-            let value = rank(b.str("value")?, &bp)?;
+            let bp = Path::Field(&path, "base");
+            let mut b = Obj::at(bv, bp)?;
+            let s = suit(b.str("suit")?, bp)?;
+            let value = rank(b.str("value")?, bp)?;
             let original_value = b
                 .opt_str("original_value")?
-                .map(|r| rank(r, &bp))
+                .map(|r| rank(r, bp))
                 .transpose()?;
             let front_key =
                 front.ok_or_else(|| SnapshotError(format!("{path}: base without front")))?;
@@ -581,15 +644,17 @@ pub fn card_from(v: &Value, path: &str) -> Result<Card> {
             Some(base)
         }
     };
-    let ap = o.sub("ability");
-    let mut ability = ability_from(o.field("ability")?, center, &ap)?;
-    let ep = o.sub("edition");
-    let edition = edition_from(o.opt("edition"), &ep)?;
-    let sp = o.sub("seal");
+    let mut ability = ability_from_at(o.field("ability")?, center, Path::Field(&path, "ability"))?;
+    let edition = edition_from(o.opt("edition"), Path::Field(&path, "edition"))?;
     let seal = o
         .opt_str("seal")?
         .map(|s| {
-            Seal::from_name(s).ok_or_else(|| SnapshotError(format!("{sp}: unknown seal {s:?}")))
+            Seal::from_name(s).ok_or_else(|| {
+                SnapshotError(format!(
+                    "{}: unknown seal {s:?}",
+                    Path::Field(&path, "seal")
+                ))
+            })
         })
         .transpose()?;
     let debuff = o.bool("debuff")?;
@@ -599,8 +664,7 @@ pub fn card_from(v: &Value, path: &str) -> Result<Card> {
         "back" => Facing::Back,
         other => return err(format!("{path}.facing: {other:?}")),
     };
-    let cp = o.sub("costs");
-    let mut costs = Obj::new(o.field("costs")?, &cp)?;
+    let mut costs = Obj::at(o.field("costs")?, Path::Field(&path, "costs"))?;
     let (base_cost, extra_cost, cost, sell_cost) = (
         costs.num("base_cost")?,
         costs.num("extra_cost")?,
@@ -608,8 +672,7 @@ pub fn card_from(v: &Value, path: &str) -> Result<Card> {
         costs.num("sell_cost")?,
     );
     costs.done()?;
-    let stp = o.sub("stickers");
-    let mut st = Obj::new(o.field("stickers")?, &stp)?;
+    let mut st = Obj::at(o.field("stickers")?, Path::Field(&path, "stickers"))?;
     ability.eternal = st.bool("eternal")?;
     ability.perishable = st.bool("perishable")?;
     ability.perish_tally = st.opt_num("perish_tally")?.into();
@@ -647,10 +710,10 @@ fn cards_json<'a>(cards: impl IntoIterator<Item = &'a Card>) -> Value {
     Value::Array(cards.into_iter().map(card_json).collect())
 }
 
-fn cards_from(v: &[Value], path: &str) -> Result<Vec<Card>> {
+fn cards_from(v: &[Value], path: Path<'_>) -> Result<Vec<Card>> {
     v.iter()
         .enumerate()
-        .map(|(i, c)| card_from(c, &format!("{path}[{i}]")))
+        .map(|(i, c)| card_from_at(c, Path::Index(&path, i)))
         .collect()
 }
 
@@ -1591,8 +1654,9 @@ fn hands_from(v: &Value) -> Result<[HandState; 12]> {
         visible: false,
     }; 12];
     for h in HandType::ALL {
-        let p = format!("$.hands.{}", h.name());
-        let mut e = Obj::new(hs.field(h.name())?, &p)?;
+        let root = Path::Str("$.hands");
+        let p = Path::Field(&root, h.name());
+        let mut e = Obj::at(hs.field(h.name())?, p)?;
         hands[h.index()] = HandState {
             level: e.num("level")?,
             chips: e.num("chips")?,
@@ -1703,11 +1767,12 @@ fn consumeable_usage_from(v: &Value) -> Result<ConsumeableUsage> {
 /// One area's cards. The deck and the discard pile hold theirs face down; the snapshot writes
 /// them face up.
 fn area_from(v: &Value, a: AreaId) -> Result<Vec<Card>> {
-    let p = format!("$.areas.{}", a.name());
+    let root = Path::Str("$.areas");
+    let p = Path::Field(&root, a.name());
     let Some(list) = v.as_array() else {
         return err(format!("{p}: expected an array"));
     };
-    let mut cards = cards_from(list, &p)?;
+    let mut cards = cards_from(list, p)?;
     if a.face_down() {
         for c in &mut cards {
             c.facing = Facing::Back;
@@ -1800,7 +1865,7 @@ fn sim_from(v: &Value) -> Result<SimState> {
             .collect::<Result<_>>()?,
         pending_deck_bottom: cards_from(
             s.arr("pending_deck_bottom")?,
-            "$.sim.pending_deck_bottom",
+            Path::Str("$.sim.pending_deck_bottom"),
         )?,
         shop_d6ed: s.bool("shop_d6ed")?,
         shop_free: s.bool("shop_free")?,
