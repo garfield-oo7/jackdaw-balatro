@@ -245,6 +245,29 @@ impl PokerHands {
         !self.get(hand).is_empty()
     }
 
+    /// Bitmask of all contained poker hands (`1 << hand.index()`).
+    pub(crate) fn mask(&self) -> u16 {
+        let mut m = 0u16;
+        for h in HandType::ALL {
+            if self.contains(h) {
+                m |= 1u16 << h.index();
+            }
+        }
+        m
+    }
+
+    /// Build a `PokerHands` whose `contains(h)` bits match `mask` (used only when a held joker
+    /// inspects `ctx.has_hand`).
+    pub(crate) fn from_mask(mask: u16) -> PokerHands {
+        let mut r = PokerHands::default();
+        for h in HandType::ALL {
+            if (mask & (1u16 << h.index())) != 0 {
+                r.by_type[h.index()].len = 1;
+            }
+        }
+        r
+    }
+
     fn set(&mut self, hand: HandType, groups: Groups) {
         self.by_type[hand.index()] = groups;
     }
@@ -261,20 +284,73 @@ pub struct EvalFlags {
 
 /// `get_X_same(num, hand)` for num 2, 3, 4 and 5 (in that order), from one pass over the hand.
 fn get_x_same_all(hand: &[EvalCard]) -> [Groups; 4] {
-    let mut count = [0usize; 15];
+    let mut ret = [Groups::default(); 4];
+    if hand.len() < 2 {
+        return ret;
+    }
+    let mut count = [0u8; 15];
+    let mut rank_mask = 0u16;
+    let mut max_count = 0u8;
+    if hand.len() <= 5 {
+        let mut at = [[0u8; 5]; 15];
+        for (i, c) in hand.iter().enumerate() {
+            if let Some(id) = c.id {
+                let id = id as usize;
+                let k = count[id] as usize;
+                at[id][k] = i as u8;
+                let n = count[id] + 1;
+                count[id] = n;
+                rank_mask |= 1u16 << id;
+                if n > max_count {
+                    max_count = n;
+                }
+            }
+        }
+        if max_count < 2 {
+            return ret;
+        }
+        let top = (max_count as usize).min(5);
+        for num in 2..=top {
+            let slot = &mut ret[num - 2];
+            let mut m = rank_mask;
+            while m != 0 {
+                let id = (15 - m.leading_zeros()) as usize;
+                m &= !(1u16 << id);
+                if count[id] as usize == num {
+                    let mut g = Group::default();
+                    for &i in &at[id][..num] {
+                        g.push(usize::from(i));
+                    }
+                    slot.push(g);
+                }
+            }
+        }
+        return ret;
+    }
     let mut at = [[0u8; MAX_CARDS]; 15];
     for (i, c) in hand.iter().enumerate() {
         if let Some(id) = c.id {
             let id = id as usize;
-            at[id][count[id]] = i as u8;
-            count[id] += 1;
+            at[id][count[id] as usize] = i as u8;
+            let n = count[id] + 1;
+            count[id] = n;
+            rank_mask |= 1u16 << id;
+            if n > max_count {
+                max_count = n;
+            }
         }
     }
-    // Lua keeps, per id, the group built from the first card of that id: its positions in order.
-    let mut ret = [Groups::default(); 4];
-    for (slot, num) in ret.iter_mut().zip(2..=5) {
-        for id in (1..=14).rev() {
-            if count[id] == num {
+    if max_count < 2 {
+        return ret;
+    }
+    let top = (max_count as usize).min(5);
+    for num in 2..=top {
+        let slot = &mut ret[num - 2];
+        let mut m = rank_mask;
+        while m != 0 {
+            let id = (15 - m.leading_zeros()) as usize;
+            m &= !(1u16 << id);
+            if count[id] as usize == num {
                 let mut g = Group::default();
                 for &i in &at[id][..num] {
                     g.push(usize::from(i));
@@ -290,6 +366,17 @@ fn get_flush(hand: &[EvalCard], flags: EvalFlags) -> Groups {
     let need = if flags.four_fingers { 4 } else { 5 };
     if hand.len() > 5 || hand.len() < need {
         return Groups::default();
+    }
+    if need == 5 {
+        let common = hand.iter().fold(0x0Fu8, |m, c| m & c.flush_suits);
+        if common == 0 {
+            return Groups::default();
+        }
+        let mut t = Group::default();
+        for i in 0..5 {
+            t.push(i);
+        }
+        return Groups::single(t);
     }
     for bit in 0..4 {
         let mut t = Group::default();
@@ -309,6 +396,24 @@ fn get_straight(hand: &[EvalCard], flags: EvalFlags) -> Groups {
     let need = if flags.four_fingers { 4 } else { 5 };
     if hand.len() > 5 || hand.len() < need {
         return Groups::default();
+    }
+    let mut rmask = 0u16;
+    for c in hand {
+        if let Some(id) = c.id
+            && id > 1
+            && id < 15
+        {
+            rmask |= 1u16 << id;
+        }
+    }
+    if (rmask.count_ones() as usize) < need {
+        return Groups::default();
+    }
+    if !flags.shortcut && need == 5 {
+        let ext = rmask | ((rmask >> 13) & 2);
+        if (ext & (ext >> 1) & (ext >> 2) & (ext >> 3) & (ext >> 4)) == 0 {
+            return Groups::default();
+        }
     }
     let mut ids = [Group::default(); 15];
     for (i, c) in hand.iter().enumerate() {
@@ -480,6 +585,276 @@ pub fn get_poker_hand_info(hand: &[EvalCard], flags: EvalFlags) -> HandInfo {
     }
 }
 
+/// Compact result of poker-hand evaluation for scoring: the best hand, a 12-bit containment mask
+/// (`1 << hand.index()`), the winning scoring group, and the Royal Flush flag (12 bytes instead
+/// of `HandInfo`'s ~596 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandSummary {
+    pub hand: Option<HandType>,
+    pub mask: u16,
+    pub scoring: Group,
+    pub royal: bool,
+}
+
+/// Evaluate `cards` directly into a [`HandSummary`] without constructing `EvalCards` or the
+/// 588-byte `PokerHands` table. Exact match with [`get_poker_hand_info`] for every hand.
+pub(crate) fn get_poker_hand_summary_from_cards(
+    cards: crate::area::Cards<'_>,
+    smeared: bool,
+    flags: EvalFlags,
+) -> HandSummary {
+    use HandType::*;
+    let n = cards.len();
+    if n == 0 {
+        return HandSummary {
+            hand: None,
+            mask: 0,
+            scoring: Group::default(),
+            royal: false,
+        };
+    }
+    if n > 5 {
+        let eval_cards: EvalCards = cards
+            .iter()
+            .map(|c| EvalCard {
+                id: c.get_id(),
+                flush_suits: c.flush_suits(smeared),
+                nominal: c.get_nominal(false),
+            })
+            .collect();
+        let info = get_poker_hand_info(&eval_cards, flags);
+        return HandSummary {
+            hand: info.hand,
+            mask: info.poker_hands.mask(),
+            scoring: info.scoring,
+            royal: info.royal,
+        };
+    }
+
+    let mut ids = [None; 5];
+    let mut count = [0u8; 15];
+    let mut rank_mask = 0u16;
+    for (i, c) in cards.iter().enumerate() {
+        // Match `eval_cards` -> `Card::get_nominal` panic behavior on accepted snapshots whose
+        // played card has no `base`.
+        let _ = c.base.as_ref().expect("get_nominal on a playing card");
+        let id = c.get_id();
+        ids[i] = id;
+        if let Some(r) = id {
+            count[r as usize] += 1;
+            rank_mask |= 1u16 << r;
+        }
+    }
+
+    // Extract rank groups (highest rank first). In <= 5 cards there is at most one 5/4/3-of-a-kind
+    // and at most two distinct pairs.
+    let (mut r5, mut r4, mut r3, mut r2_hi, mut r2_lo) = (0u8, 0u8, 0u8, 0u8, 0u8);
+    let mut m = rank_mask;
+    while m != 0 {
+        let r = (15 - m.leading_zeros()) as u8;
+        m &= !(1u16 << r);
+        match count[r as usize] {
+            5 => r5 = r,
+            4 => r4 = r,
+            3 => r3 = r,
+            2 => {
+                if r2_hi == 0 {
+                    r2_hi = r;
+                } else {
+                    r2_lo = r;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let need = if flags.four_fingers { 4 } else { 5 };
+    let flush_group: Option<Group> = if n < need {
+        None
+    } else if need == 5 {
+        let mut common = 0x0Fu8;
+        for c in cards {
+            common &= c.flush_suits(smeared);
+            if common == 0 {
+                break;
+            }
+        }
+        if common != 0 {
+            let mut g = Group::default();
+            for i in 0..5 {
+                g.push(i);
+            }
+            Some(g)
+        } else {
+            None
+        }
+    } else {
+        let mut fs = [0u8; 5];
+        for (dst, c) in fs[..n].iter_mut().zip(cards) {
+            *dst = c.flush_suits(smeared);
+        }
+        let mut found = None;
+        for bit in 0..4 {
+            let mut g = Group::default();
+            for (i, &f) in fs[..n].iter().enumerate() {
+                if f & (1 << bit) != 0 {
+                    g.push(i);
+                }
+            }
+            if g.len() >= need {
+                found = Some(g);
+                break;
+            }
+        }
+        found
+    };
+
+    let straight_group: Option<Group> = if n < need || (rank_mask.count_ones() as usize) < need {
+        None
+    } else {
+        let mut possible = true;
+        if !flags.shortcut && need == 5 {
+            let ext = rank_mask | ((rank_mask >> 13) & 2);
+            if (ext & (ext >> 1) & (ext >> 2) & (ext >> 3) & (ext >> 4)) == 0 {
+                possible = false;
+            }
+        }
+        if !possible {
+            None
+        } else {
+            let mut t = Group::default();
+            let mut straight_length = 0usize;
+            let mut straight = false;
+            let mut skipped_rank = false;
+            for j in 1..=14usize {
+                let rank = if j == 1 { 14 } else { j };
+                if (rank_mask & (1u16 << rank)) != 0 {
+                    straight_length += 1;
+                    skipped_rank = false;
+                    for (i, &id) in ids[..n].iter().enumerate() {
+                        if id == Some(rank as u8) {
+                            t.push(i);
+                        }
+                    }
+                } else if flags.shortcut && !skipped_rank && j != 14 {
+                    skipped_rank = true;
+                } else {
+                    straight_length = 0;
+                    skipped_rank = false;
+                    if !straight {
+                        t = Group::default();
+                    }
+                    if straight {
+                        break;
+                    }
+                }
+                if straight_length >= need {
+                    straight = true;
+                }
+            }
+            straight.then_some(t)
+        }
+    };
+
+    let has_5 = r5 != 0;
+    let has_4 = r4 != 0;
+    let has_3 = r3 != 0;
+    let has_2 = r2_hi != 0;
+    let has_flush = flush_group.is_some();
+    let has_straight = straight_group.is_some();
+
+    let mut mask = 1u16 << HighCard.index();
+    if has_5 && has_flush {
+        mask |= 1u16 << FlushFive.index();
+    }
+    if has_3 && has_2 && has_flush {
+        mask |= 1u16 << FlushHouse.index();
+    }
+    if has_5 {
+        mask |= 1u16 << FiveOfAKind.index();
+    }
+    if has_flush && has_straight {
+        mask |= 1u16 << StraightFlush.index();
+    }
+    if has_4 || has_5 {
+        mask |= 1u16 << FourOfAKind.index();
+    }
+    if has_3 && has_2 {
+        mask |= 1u16 << FullHouse.index();
+    }
+    if has_flush {
+        mask |= 1u16 << Flush.index();
+    }
+    if has_straight {
+        mask |= 1u16 << Straight.index();
+    }
+    if has_3 || has_4 || has_5 {
+        mask |= 1u16 << ThreeOfAKind.index();
+    }
+    if r2_lo != 0 || (has_3 && has_2) {
+        mask |= 1u16 << TwoPair.index();
+    }
+    if has_2 || has_3 || has_4 || has_5 {
+        mask |= 1u16 << Pair.index();
+    }
+
+    let best = HandType::ALL[mask.trailing_zeros() as usize];
+    let group_of = |target: u8| {
+        let mut g = Group::default();
+        for (i, &id) in ids[..n].iter().enumerate() {
+            if id == Some(target) {
+                g.push(i);
+            }
+        }
+        g
+    };
+    let scoring = match best {
+        FlushFive | FiveOfAKind => group_of(r5),
+        FlushHouse | FullHouse => concat(&group_of(r3), &group_of(r2_hi)),
+        StraightFlush => {
+            let f = flush_group.unwrap();
+            let mut ret = f;
+            for &i in straight_group.unwrap().as_slice() {
+                if !f.contains(i as usize) {
+                    ret.push(i as usize);
+                }
+            }
+            ret
+        }
+        FourOfAKind => group_of(r4),
+        Flush => flush_group.unwrap(),
+        Straight => straight_group.unwrap(),
+        ThreeOfAKind => group_of(r3),
+        TwoPair => concat(&group_of(r2_hi), &group_of(r2_lo)),
+        Pair => group_of(r2_hi),
+        HighCard => {
+            let mut best_i = 0usize;
+            let mut best_nom = cards[0].get_nominal(false);
+            for i in 1..n {
+                let nom = cards[i].get_nominal(false);
+                if nom > best_nom {
+                    best_nom = nom;
+                    best_i = i;
+                }
+            }
+            let mut g = Group::default();
+            g.push(best_i);
+            g
+        }
+    };
+    let royal = best == StraightFlush
+        && scoring
+            .as_slice()
+            .iter()
+            .all(|&i| ids[i as usize].is_some_and(|id| id >= 10));
+    HandSummary {
+        hand: Some(best),
+        mask,
+        scoring,
+        royal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +892,87 @@ mod tests {
         let info = get_poker_hand_info(&[], EvalFlags::default());
         assert_eq!(info.hand, None);
         assert!(info.scoring.is_empty());
+    }
+
+    #[test]
+    fn summary_from_cards_matches_get_poker_hand_info() {
+        use crate::area::Cards;
+        use crate::card::{Card, CostContext, Rank, Suit};
+        use jackdaw_data::centers;
+
+        let mut rng: u64 = 0x51a7_cafe_1234_5678;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let centers_pool = [centers::C_BASE, centers::M_STONE, centers::M_WILD];
+        for smeared in [false, true] {
+            for four_fingers in [false, true] {
+                for shortcut in [false, true] {
+                    let flags = EvalFlags {
+                        four_fingers,
+                        shortcut,
+                    };
+                    for case in 0..400u32 {
+                        let len = (next() % 7) as usize; // 0..=6 cards (tests fast 0..=5 and >5 fallback)
+                        let mut cards = Vec::with_capacity(len);
+                        for k in 0..len {
+                            let suit = Suit::ALL[(next() % 4) as usize];
+                            let rank = Rank::ALL[(next() % 13) as usize];
+                            let center = centers_pool[(next() % 8).min(2) as usize];
+                            let front = crate::card::Base::front_for(suit, rank);
+                            let mut c = Card::new(
+                                case * 10 + k as u32 + 1,
+                                center,
+                                Some(front),
+                                0.0,
+                                &CostContext::default(),
+                            );
+                            c.debuff = next() % 7 == 0;
+                            cards.push(c);
+                        }
+                        let eval: EvalCards = cards
+                            .iter()
+                            .map(|c| EvalCard {
+                                id: c.get_id(),
+                                flush_suits: c.flush_suits(smeared),
+                                nominal: c.get_nominal(false),
+                            })
+                            .collect();
+                        let want = get_poker_hand_info(&eval, flags);
+                        let got = get_poker_hand_summary_from_cards(
+                            Cards::from_slice(&cards),
+                            smeared,
+                            flags,
+                        );
+                        assert_eq!(got.hand, want.hand);
+                        assert_eq!(got.mask, want.poker_hands.mask());
+                        assert_eq!(got.scoring, want.scoring);
+                        assert_eq!(got.royal, want.royal);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "get_nominal on a playing card")]
+    fn summary_from_cards_panics_on_missing_base_even_with_pair() {
+        use crate::area::Cards;
+        use crate::card::{Card, CostContext, Rank, Suit};
+        use jackdaw_data::centers;
+
+        let f1 = crate::card::Base::front_for(Suit::Spades, Rank::Ace);
+        let f2 = crate::card::Base::front_for(Suit::Hearts, Rank::Ace);
+        let c1 = Card::new(1, centers::C_BASE, Some(f1), 0.0, &CostContext::default());
+        let c2 = Card::new(2, centers::C_BASE, Some(f2), 0.0, &CostContext::default());
+        let c3 = Card::new(3, centers::C_BASE, None, 0.0, &CostContext::default());
+        let _ = get_poker_hand_summary_from_cards(
+            Cards::from_slice(&[c1, c2, c3]),
+            false,
+            EvalFlags::default(),
+        );
     }
 }

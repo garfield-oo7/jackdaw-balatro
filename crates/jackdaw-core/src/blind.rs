@@ -5,7 +5,7 @@ use jackdaw_data::{BlindId, Value, blinds};
 use crate::area::AreaId;
 use crate::event::Event;
 use crate::game::Game;
-use crate::hand_eval::{HandType, PokerHands};
+use crate::hand_eval::HandType;
 use crate::state::{BlindSlot, BlindState};
 
 /// What `Blind:debuff_card` reads besides the card (blind.lua:624-652): the blind's debuff
@@ -255,11 +255,11 @@ impl Game {
     }
 
     /// `Blind:debuff_hand(cards, hand, handname, check)` (blind.lua:519-570). `cards` is the
-    /// number of cards in the hand.
+    /// number of cards in the hand, `hands_mask` has bit `1 << h.index()` for each contained hand.
     pub(crate) fn blind_debuff_hand(
         &mut self,
         cards: usize,
-        hands: &PokerHands,
+        hands_mask: u16,
         handname: HandType,
         check: bool,
     ) -> bool {
@@ -269,13 +269,17 @@ impl Game {
         if b.disabled {
             return false;
         }
+        if matches!(b.key, None | Some(blinds::BL_SMALL | blinds::BL_BIG)) {
+            self.blind_mut().triggered = false;
+            return false;
+        }
         let name = self.blind_name();
         let debuff = self.blind_debuff();
         let get = |k: &str| jackdaw_data::lookup(debuff, k);
         // `self.debuff` is always a table, so this block always runs.
         self.blind_mut().triggered = false;
         if let Some(Value::Str(h)) = get("hand")
-            && hands.contains(HandType::from_name(h).expect("boss hand"))
+            && (hands_mask & (1u16 << HandType::from_name(h).expect("boss hand").index())) != 0
         {
             self.blind_mut().triggered = true;
             return true;

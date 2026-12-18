@@ -8,8 +8,11 @@ use crate::area::Ids;
 use crate::card::Card;
 use crate::event::Event;
 use crate::game::Game;
-use crate::hand_eval::{EvalCard, EvalCards, EvalFlags, HandType, PokerHands, get_poker_hand_info};
-use crate::joker::{Ctx, Kind};
+use crate::hand_eval::{EvalCard, EvalCards, EvalFlags, HandType, PokerHands};
+use crate::joker::{
+    Ctx, HOOK_AFTER, HOOK_BEFORE, HOOK_DEBUFFED, HOOK_DESTROYING, HOOK_IND_HAND, HOOK_IND_PLAY,
+    HOOK_OTHER_JOKER, HOOK_REMOVE_CARDS, HOOK_REP_HAND, HOOK_REP_PLAY, HOOK_USES_HANDS, Kind,
+};
 use crate::lua;
 use crate::state::LastScore;
 use crate::trace::{ScoreEvent, ScoreKind};
@@ -222,17 +225,58 @@ impl Game {
         ctx.full_hand = &s.full_hand;
         ctx.scoring_hand = &s.scoring_hand;
         ctx.scoring_name = Some(s.text);
-        ctx.poker_hands = Some(&s.poker_hands);
+        ctx.poker_hands = s.poker_hands.as_ref();
         ctx
     }
 
     /// `G.FUNCS.evaluate_play()` (state_events.lua:571-1086).
     pub(crate) fn evaluate_play(&mut self) {
+        self.evaluate_play_inner(false);
+    }
+
+    /// Inner `evaluate_play`. When `defer_set_chips` is true and no other events are queued (nor
+    /// `HOOK_AFTER` / `debuff_played_cards` present), returns `Some(new_chips)` without pushing
+    /// `Event::SetChips` to `self.rt.queue`, avoiding `VecDeque` allocation on the fast path.
+    pub(crate) fn evaluate_play_inner(&mut self, defer_set_chips: bool) -> Option<f64> {
         let full_hand = self.gs.areas.ids(AreaId::Play);
-        let info = get_poker_hand_info(&self.eval_cards(self.gs.areas.play()), self.eval_flags());
-        let Some(text) = info.hand else {
-            return;
-        };
+        // Single pass over jokers for scoring hooks and passive flags; also scan consumables
+        // for the four passive flags so accepted snapshots with jokers in `areas.consumables`
+        // match `Game::has_joker_center`, while keeping hook dispatch scoped to `areas.jokers`.
+        let (mut four_fingers, mut shortcut, mut smeared, mut splash) =
+            (false, false, false, false);
+        let mut hooks = 0u16;
+        for j in self.gs.areas.jokers() {
+            hooks |= crate::joker::center_score_hooks(j.center);
+            if !j.debuff {
+                match j.center {
+                    jackdaw_data::centers::J_FOUR_FINGERS => four_fingers = true,
+                    jackdaw_data::centers::J_SHORTCUT => shortcut = true,
+                    jackdaw_data::centers::J_SMEARED => smeared = true,
+                    jackdaw_data::centers::J_SPLASH => splash = true,
+                    _ => {}
+                }
+            }
+        }
+        for c in self.gs.areas.consumables() {
+            if !c.debuff {
+                match c.center {
+                    jackdaw_data::centers::J_FOUR_FINGERS => four_fingers = true,
+                    jackdaw_data::centers::J_SHORTCUT => shortcut = true,
+                    jackdaw_data::centers::J_SMEARED => smeared = true,
+                    jackdaw_data::centers::J_SPLASH => splash = true,
+                    _ => {}
+                }
+            }
+        }
+        let info = crate::hand_eval::get_poker_hand_summary_from_cards(
+            self.gs.areas.play(),
+            smeared,
+            EvalFlags {
+                four_fingers,
+                shortcut,
+            },
+        );
+        let text = info.hand?;
         let h = self.gs.hand_mut(text);
         h.played += 1.0;
         h.played_this_round += 1.0;
@@ -242,30 +286,46 @@ impl Game {
         // The scoring hand: the best hand's cards, plus every played Stone Card (or every
         // played card with Splash), in play order.
         let mut scoring = Ids::from_slice(&[]);
-        for &i in info.scoring.as_slice() {
-            scoring.push(full_hand[i as usize]);
-        }
-        if self.has_joker_center(jackdaw_data::centers::J_SPLASH) {
+        if splash {
             scoring = full_hand.clone();
+        } else if full_hand.len() <= 8 {
+            let mut mask = 0u8;
+            for &i in info.scoring.as_slice() {
+                mask |= 1u8 << i;
+            }
+            for (i, c) in self.gs.areas.play().iter().enumerate() {
+                if c.is_stone() {
+                    mask |= 1u8 << i;
+                }
+            }
+            for (i, &id) in full_hand.iter().enumerate() {
+                if (mask & (1u8 << i)) != 0 {
+                    scoring.push(id);
+                }
+            }
         } else {
+            for &i in info.scoring.as_slice() {
+                scoring.push(full_hand[i as usize]);
+            }
             for c in self.gs.areas.play() {
                 if c.is_stone() && !scoring.contains(&c.sort_id) {
                     scoring.push(c.sort_id);
                 }
             }
+            scoring.sort_by_key(|id| full_hand.iter().position(|p| p == id));
         }
-        scoring.sort_by_key(|id| full_hand.iter().position(|p| p == id));
+        let poker_hands = (hooks & HOOK_USES_HANDS != 0).then(|| PokerHands::from_mask(info.mask));
         let s = Scoring {
             full_hand,
             scoring_hand: scoring,
             text,
-            poker_hands: info.poker_hands,
+            poker_hands,
         };
         let full_hand = &s.full_hand;
         let scoring = &s.scoring_hand;
         self.trace_play(text, full_hand, scoring);
-        // One effect list, refilled for each card: the first entry is the card's own effect.
-        let mut effects: Vec<Effect> = Vec::with_capacity(1 + self.gs.areas.jokers().len());
+        // Joker effects per card: empty until a joker triggers (zero allocations in the common case).
+        let mut joker_effects: Vec<Effect> = Vec::new();
         // Recording only: the joker each later effect came from, and what repeats a card (one
         // entry per repetition). Empty vectors don't allocate.
         let mut whose: Vec<u32> = Vec::new();
@@ -274,26 +334,28 @@ impl Game {
 
         let mut mult;
         let mut hand_chips;
-        let debuffed = self.blind_debuff_hand(full_hand.len(), &info.poker_hands, text, false);
+        let debuffed = self.blind_debuff_hand(full_hand.len(), info.mask, text, false);
         if !debuffed {
-            for j in self.gs.areas.ids(AreaId::Jokers) {
-                let mut ctx = self.scoring_ctx(Kind::Before, &s);
-                ctx.cardarea = Some(AreaId::Jokers);
-                let Some(e) = self.eval_joker(j, &mut ctx) else {
-                    continue;
-                };
-                let by = Some(e.card.unwrap_or(j));
-                if let Some(x) = e.dollars {
-                    // To Do List: paid as it triggers.
-                    let h = self.gs.hand(text);
-                    let (c, m) = (h.chips, h.mult);
-                    self.record(|| ScoreEvent::new(ScoreKind::Joker, by, c, m).dollars(x));
-                }
-                if e.level_up {
-                    self.level_up_hand(text, 1.0);
-                    let h = self.gs.hand(text);
-                    let (level, c, m) = (h.level, h.chips, h.mult);
-                    self.record(|| ScoreEvent::new(ScoreKind::LevelUp, by, c, m).level(level));
+            if hooks & HOOK_BEFORE != 0 {
+                for j in self.gs.areas.ids(AreaId::Jokers) {
+                    let mut ctx = self.scoring_ctx(Kind::Before, &s);
+                    ctx.cardarea = Some(AreaId::Jokers);
+                    let Some(e) = self.eval_joker(j, &mut ctx) else {
+                        continue;
+                    };
+                    let by = Some(e.card.unwrap_or(j));
+                    if let Some(x) = e.dollars {
+                        // To Do List: paid as it triggers.
+                        let h = self.gs.hand(text);
+                        let (c, m) = (h.chips, h.mult);
+                        self.record(|| ScoreEvent::new(ScoreKind::Joker, by, c, m).dollars(x));
+                    }
+                    if e.level_up {
+                        self.level_up_hand(text, 1.0);
+                        let h = self.gs.hand(text);
+                        let (level, c, m) = (h.level, h.chips, h.mult);
+                        self.record(|| ScoreEvent::new(ScoreKind::LevelUp, by, c, m).level(level));
+                    }
                 }
             }
             mult = mod_mult(self.gs.hand(text).mult);
@@ -325,15 +387,17 @@ impl Game {
                         again.extend(std::iter::repeat_n(id, n));
                     }
                 }
-                for j in self.gs.areas.ids(AreaId::Jokers) {
-                    let mut ctx = self.scoring_ctx(Kind::Repetition, &s);
-                    ctx.cardarea = Some(AreaId::Play);
-                    ctx.other_card = Some(id);
-                    if let Some(e) = self.eval_joker(j, &mut ctx) {
-                        let n = e.repetitions.unwrap_or(0.0) as usize;
-                        reps += n;
-                        if tracing {
-                            again.extend(std::iter::repeat_n(e.card.unwrap_or(j), n));
+                if hooks & HOOK_REP_PLAY != 0 {
+                    for j in self.gs.areas.ids(AreaId::Jokers) {
+                        let mut ctx = self.scoring_ctx(Kind::Repetition, &s);
+                        ctx.cardarea = Some(AreaId::Play);
+                        ctx.other_card = Some(id);
+                        if let Some(e) = self.eval_joker(j, &mut ctx) {
+                            let n = e.repetitions.unwrap_or(0.0) as usize;
+                            reps += n;
+                            if tracing {
+                                again.extend(std::iter::repeat_n(e.card.unwrap_or(j), n));
+                            }
                         }
                     }
                 }
@@ -344,24 +408,29 @@ impl Game {
                             ScoreEvent::new(ScoreKind::Retrigger, by, hand_chips, mult).target(id)
                         });
                     }
-                    effects.clear();
+                    joker_effects.clear();
                     whose.clear();
-                    effects.push(self.eval_played_card(id));
-                    for k in self.gs.areas.ids(AreaId::Jokers) {
-                        let mut ctx = self.scoring_ctx(Kind::Individual, &s);
-                        ctx.cardarea = Some(AreaId::Play);
-                        ctx.other_card = Some(id);
-                        if let Some(e) = self.calculate_joker(k, &mut ctx) {
-                            effects.push(e);
-                            if tracing {
-                                whose.push(k);
+                    let card_eff = self.eval_played_card(id);
+                    if hooks & HOOK_IND_PLAY != 0 {
+                        for k in self.gs.areas.ids(AreaId::Jokers) {
+                            let mut ctx = self.scoring_ctx(Kind::Individual, &s);
+                            ctx.cardarea = Some(AreaId::Play);
+                            ctx.other_card = Some(id);
+                            if let Some(e) = self.calculate_joker(k, &mut ctx) {
+                                joker_effects.push(e);
+                                if tracing {
+                                    whose.push(k);
+                                }
                             }
                         }
                     }
                     if let Some(c) = self.gs.areas.card_mut(id) {
                         c.lucky_trigger = false;
                     }
-                    for (n, e) in effects.iter().enumerate() {
+                    for (n, e) in std::iter::once(&card_eff)
+                        .chain(joker_effects.iter())
+                        .enumerate()
+                    {
                         // The card's own bonus, or a joker's effect on it.
                         let (kind, by, on) = if n == 0 {
                             (ScoreKind::Card, Some(id), None)
@@ -432,7 +501,19 @@ impl Game {
                 }
             }
 
+            let has_hand_ind = hooks & HOOK_IND_HAND != 0;
+            let has_hand_rep = hooks & HOOK_REP_HAND != 0;
             for id in self.gs.areas.ids(AreaId::Hand) {
+                // Fast skip when no held-card joker is active and the card has no held-card effect.
+                if !has_hand_ind
+                    && self
+                        .gs
+                        .areas
+                        .card(id)
+                        .is_some_and(|c| c.get_chip_h_mult() <= 0.0 && c.get_chip_h_x_mult() <= 0.0)
+                {
+                    continue;
+                }
                 let mut reps = 1usize;
                 let mut j = 0;
                 again.clear();
@@ -443,49 +524,66 @@ impl Game {
                             ScoreEvent::new(ScoreKind::Retrigger, by, hand_chips, mult).target(id)
                         });
                     }
-                    effects.clear();
+                    joker_effects.clear();
                     whose.clear();
-                    effects.push(self.eval_held_card(id));
-                    for k in self.gs.areas.ids(AreaId::Jokers) {
-                        let mut ctx = self.scoring_ctx(Kind::Individual, &s);
-                        ctx.cardarea = Some(AreaId::Hand);
-                        ctx.other_card = Some(id);
-                        if let Some(e) = self.calculate_joker(k, &mut ctx) {
-                            effects.push(e);
-                            if tracing {
-                                whose.push(k);
+                    let card_eff = self.eval_held_card(id);
+                    if has_hand_ind {
+                        for k in self.gs.areas.ids(AreaId::Jokers) {
+                            let mut ctx = self.scoring_ctx(Kind::Individual, &s);
+                            ctx.cardarea = Some(AreaId::Hand);
+                            ctx.other_card = Some(id);
+                            if let Some(e) = self.calculate_joker(k, &mut ctx) {
+                                joker_effects.push(e);
+                                if tracing {
+                                    whose.push(k);
+                                }
                             }
                         }
                     }
                     if j == 0 {
-                        let has_effect = !effects[0].is_empty() || effects.len() > 1;
+                        let card_non_empty = !card_eff.is_empty();
+                        let has_effect = card_non_empty || !joker_effects.is_empty();
                         if has_effect && let Some(n) = self.red_seal_repetitions(id) {
                             reps += n;
                             if tracing {
                                 again.extend(std::iter::repeat_n(id, n));
                             }
                         }
-                        let jokers = self.gs.areas.ids(AreaId::Jokers);
-                        let card_effects: Vec<bool> = if jokers.is_empty() {
-                            Vec::new()
-                        } else {
-                            effects.iter().map(|e| !e.is_empty()).collect()
-                        };
-                        for k in jokers {
-                            let mut ctx = self.scoring_ctx(Kind::Repetition, &s);
-                            ctx.cardarea = Some(AreaId::Hand);
-                            ctx.other_card = Some(id);
-                            ctx.card_effects = &card_effects;
-                            if let Some(e) = self.eval_joker(k, &mut ctx) {
-                                let n = e.repetitions.unwrap_or(0.0) as usize;
-                                reps += n;
-                                if tracing {
-                                    again.extend(std::iter::repeat_n(e.card.unwrap_or(k), n));
+                        if has_hand_rep {
+                            let n_eff = 1 + joker_effects.len();
+                            let mut ce_inline = [false; 16];
+                            let mut ce_spill = Vec::new();
+                            let card_effects: &[bool] = if n_eff <= ce_inline.len() {
+                                ce_inline[0] = card_non_empty;
+                                for (dst, e) in ce_inline[1..n_eff].iter_mut().zip(&joker_effects) {
+                                    *dst = !e.is_empty();
+                                }
+                                &ce_inline[..n_eff]
+                            } else {
+                                ce_spill.reserve(n_eff);
+                                ce_spill.push(card_non_empty);
+                                ce_spill.extend(joker_effects.iter().map(|e| !e.is_empty()));
+                                &ce_spill
+                            };
+                            for k in self.gs.areas.ids(AreaId::Jokers) {
+                                let mut ctx = self.scoring_ctx(Kind::Repetition, &s);
+                                ctx.cardarea = Some(AreaId::Hand);
+                                ctx.other_card = Some(id);
+                                ctx.card_effects = card_effects;
+                                if let Some(e) = self.eval_joker(k, &mut ctx) {
+                                    let n = e.repetitions.unwrap_or(0.0) as usize;
+                                    reps += n;
+                                    if tracing {
+                                        again.extend(std::iter::repeat_n(e.card.unwrap_or(k), n));
+                                    }
                                 }
                             }
                         }
                     }
-                    for (n, e) in effects.iter().enumerate() {
+                    for (n, e) in std::iter::once(&card_eff)
+                        .chain(joker_effects.iter())
+                        .enumerate()
+                    {
                         // The held card's own bonus, or a joker's effect on it.
                         let (kind, by, on) = if n == 0 {
                             (ScoreKind::Held, Some(id), None)
@@ -516,6 +614,7 @@ impl Game {
 
             let jokers = self.gs.areas.ids(AreaId::Jokers);
             let consumables = self.gs.areas.ids(AreaId::Consumables);
+            let has_other_joker = hooks & HOOK_OTHER_JOKER != 0;
             for id in jokers.iter().chain(consumables.iter()).copied() {
                 let edition = self.edition_mods(id);
                 let ed_event = |c, m| ScoreEvent::new(ScoreKind::Edition, Some(id), c, m);
@@ -551,23 +650,25 @@ impl Game {
                         self.record(|| ev(hand_chips, mult).dollars(x));
                     }
                 }
-                for v in self.gs.areas.ids(AreaId::Jokers) {
-                    let mut ctx = self.scoring_ctx(Kind::OtherJoker, &s);
-                    ctx.other_joker = Some(id);
-                    if let Some(e) = self.calculate_joker(v, &mut ctx) {
-                        let by = Some(e.card.unwrap_or(v));
-                        let ev = |c, m| ScoreEvent::new(ScoreKind::Joker, by, c, m).target(id);
-                        if let Some(m) = e.mult_mod {
-                            mult = mod_mult(lua::add(mult, m));
-                            self.record(|| ev(hand_chips, mult).mult(m));
-                        }
-                        if let Some(c) = e.chip_mod {
-                            hand_chips = self.mod_chips(lua::add(hand_chips, c));
-                            self.record(|| ev(hand_chips, mult).chips(c));
-                        }
-                        if let Some(x) = e.xmult_mod {
-                            mult = mod_mult(lua::mul(mult, x));
-                            self.record(|| ev(hand_chips, mult).x_mult(x));
+                if has_other_joker {
+                    for v in self.gs.areas.ids(AreaId::Jokers) {
+                        let mut ctx = self.scoring_ctx(Kind::OtherJoker, &s);
+                        ctx.other_joker = Some(id);
+                        if let Some(e) = self.calculate_joker(v, &mut ctx) {
+                            let by = Some(e.card.unwrap_or(v));
+                            let ev = |c, m| ScoreEvent::new(ScoreKind::Joker, by, c, m).target(id);
+                            if let Some(m) = e.mult_mod {
+                                mult = mod_mult(lua::add(mult, m));
+                                self.record(|| ev(hand_chips, mult).mult(m));
+                            }
+                            if let Some(c) = e.chip_mod {
+                                hand_chips = self.mod_chips(lua::add(hand_chips, c));
+                                self.record(|| ev(hand_chips, mult).chips(c));
+                            }
+                            if let Some(x) = e.xmult_mod {
+                                mult = mod_mult(lua::mul(mult, x));
+                                self.record(|| ev(hand_chips, mult).x_mult(x));
+                            }
                         }
                     }
                 }
@@ -584,15 +685,18 @@ impl Game {
             }
 
             let mut destroyed = Vec::new();
+            let has_destroying = hooks & HOOK_DESTROYING != 0;
             for &id in scoring {
                 let mut hit = false;
-                for j in self.gs.areas.ids(AreaId::Jokers) {
-                    let mut ctx = Ctx::new(Kind::DestroyingCard);
-                    ctx.destroying_card = Some(id);
-                    ctx.full_hand = full_hand;
-                    if self.calculate_joker(j, &mut ctx).is_some() {
-                        hit = true;
-                        break;
+                if has_destroying {
+                    for j in self.gs.areas.ids(AreaId::Jokers) {
+                        let mut ctx = Ctx::new(Kind::DestroyingCard);
+                        ctx.destroying_card = Some(id);
+                        ctx.full_hand = full_hand;
+                        if self.calculate_joker(j, &mut ctx).is_some() {
+                            hit = true;
+                            break;
+                        }
                     }
                 }
                 let glass = self.gs.areas.card(id).and_then(|c| {
@@ -624,11 +728,13 @@ impl Game {
                     });
                 }
             }
-            for j in self.gs.areas.ids(AreaId::Jokers) {
-                let mut ctx = Ctx::new(Kind::RemovePlayingCards);
-                ctx.cardarea = Some(AreaId::Jokers);
-                ctx.removed = &destroyed;
-                self.eval_joker(j, &mut ctx);
+            if hooks & HOOK_REMOVE_CARDS != 0 {
+                for j in self.gs.areas.ids(AreaId::Jokers) {
+                    let mut ctx = Ctx::new(Kind::RemovePlayingCards);
+                    ctx.cardarea = Some(AreaId::Jokers);
+                    ctx.removed = &destroyed;
+                    self.eval_joker(j, &mut ctx);
+                }
             }
             for id in destroyed {
                 self.queue(Event::RemoveCard(id));
@@ -642,31 +748,45 @@ impl Game {
             mult = mod_mult(0.0);
             hand_chips = self.mod_chips(0.0);
             self.record(|| ScoreEvent::new(ScoreKind::NotAllowed, None, hand_chips, mult));
-            for j in self.gs.areas.ids(AreaId::Jokers) {
-                let mut ctx = self.scoring_ctx(Kind::DebuffedHand, &s);
-                ctx.cardarea = Some(AreaId::Jokers);
-                if let Some(e) = self.eval_joker(j, &mut ctx)
-                    && let Some(x) = e.dollars
-                {
-                    // Matador: paid as it triggers.
-                    let by = Some(e.card.unwrap_or(j));
-                    self.record(|| {
-                        ScoreEvent::new(ScoreKind::Joker, by, hand_chips, mult).dollars(x)
-                    });
+            if hooks & HOOK_DEBUFFED != 0 {
+                for j in self.gs.areas.ids(AreaId::Jokers) {
+                    let mut ctx = self.scoring_ctx(Kind::DebuffedHand, &s);
+                    ctx.cardarea = Some(AreaId::Jokers);
+                    if let Some(e) = self.eval_joker(j, &mut ctx)
+                        && let Some(x) = e.dollars
+                    {
+                        // Matador: paid as it triggers.
+                        let by = Some(e.card.unwrap_or(j));
+                        self.record(|| {
+                            ScoreEvent::new(ScoreKind::Joker, by, hand_chips, mult).dollars(x)
+                        });
+                    }
                 }
             }
         }
 
         let total = lua::floor(lua::mul(hand_chips, mult));
-        self.queue(Event::SetChips(lua::add(self.gs.chips, total)));
-        for j in self.gs.areas.ids(AreaId::Jokers) {
-            let mut ctx = self.scoring_ctx(Kind::After, &s);
-            ctx.cardarea = Some(AreaId::Jokers);
-            self.eval_joker(j, &mut ctx);
-        }
-        if self.gs.modifier("debuff_played_cards").is_some() {
-            self.queue(Event::PermaDebuff(scoring.to_vec()));
-        }
+        let new_chips = lua::add(self.gs.chips, total);
+        let deferred = if defer_set_chips
+            && self.rt.queue.is_empty()
+            && hooks & HOOK_AFTER == 0
+            && self.gs.modifiers.is_empty()
+        {
+            Some(new_chips)
+        } else {
+            self.queue(Event::SetChips(new_chips));
+            if hooks & HOOK_AFTER != 0 {
+                for j in self.gs.areas.ids(AreaId::Jokers) {
+                    let mut ctx = self.scoring_ctx(Kind::After, &s);
+                    ctx.cardarea = Some(AreaId::Jokers);
+                    self.eval_joker(j, &mut ctx);
+                }
+            }
+            if self.gs.modifier("debuff_played_cards").is_some() {
+                self.queue(Event::PermaDebuff(scoring.to_vec()));
+            }
+            None
+        };
         self.gs.sim.last_score = Some(LastScore {
             hand_type: text,
             chips: hand_chips,
@@ -676,6 +796,7 @@ impl Game {
             dollars: self.rt.dollar_buffer,
             debuffed,
         });
+        deferred
     }
 }
 
@@ -684,5 +805,68 @@ struct Scoring {
     full_hand: Ids,
     scoring_hand: Ids,
     text: HandType,
-    poker_hands: PokerHands,
+    poker_hands: Option<PokerHands>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::Action;
+    use crate::debug::{AddKey, AddSpec};
+    use crate::run::RunSpec;
+
+    #[test]
+    fn passive_joker_in_consumables_area_still_applies() {
+        for id in [
+            jackdaw_data::centers::J_FOUR_FINGERS,
+            jackdaw_data::centers::J_SHORTCUT,
+            jackdaw_data::centers::J_SMEARED,
+            jackdaw_data::centers::J_SPLASH,
+        ] {
+            assert_eq!(jackdaw_data::same_name_centers(id), &[id]);
+        }
+
+        let spec = RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "SPLASH1".into(),
+            challenge: None,
+        };
+        let mut g = Game::new_run(&spec).unwrap();
+        g.step(&Action::SelectBlind).unwrap();
+        g.debug_add(&AddSpec::new(AddKey::Joker(
+            jackdaw_data::centers::J_SPLASH,
+        )))
+        .unwrap();
+
+        // Move Splash from areas.jokers to areas.consumables via snapshot import.
+        let mut snap = g.snapshot();
+        let splash = snap["areas"]["jokers"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        snap["areas"]["consumables"]
+            .as_array_mut()
+            .unwrap()
+            .push(splash);
+        let mut g = Game::from_snapshot(&snap).unwrap();
+        assert!(g.gs.areas.jokers().is_empty());
+        assert_eq!(g.gs.areas.consumables().len(), 1);
+
+        // Pick two cards of distinct ranks from hand (first two non-matching ranks).
+        let hand = g.gs.areas.hand();
+        let c1 = &hand[0];
+        let (idx2, c2) = hand
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.get_id() != c1.get_id())
+            .expect("hand has two distinct ranks");
+        let expected_chips = 5.0 + c1.get_chip_bonus() + c2.get_chip_bonus();
+
+        g.step(&Action::PlayHand(vec![0, idx2])).unwrap();
+        let score = g.gs.sim.last_score.as_ref().expect("hand scored");
+        assert_eq!(score.hand_type, HandType::HighCard);
+        assert_eq!(score.chips, expected_chips);
+    }
 }

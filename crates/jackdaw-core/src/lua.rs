@@ -125,22 +125,32 @@ pub fn truncate13(x: f64) -> f64 {
     };
     let shift = (-exp) as u32;
     let scaled = u128::from(mant) * 10_000_000_000_000u128; // < 2^97
-    let q = if shift >= 128 {
+    let q: u64 = if shift <= 63 {
+        // Common case (~99.95% of uniform [0, 1) draws: a >= 2^-11, so 53 <= shift <= 63).
+        // Avoids 128-bit variable shifts, subtracts, and compares.
+        let lo = scaled as u64;
+        let hi = (scaled >> 64) as u64;
+        let q = (hi << (64 - shift)) | (lo >> shift);
+        let rem = lo & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        q + u64::from(rem > half || (rem == half && (q & 1) == 1))
+    } else if shift >= 128 {
         0 // scaled < 2^97 <= 2^(shift-1): rounds down to zero
     } else {
         let q = scaled >> shift;
         let rem = scaled - (q << shift);
         let half = 1u128 << (shift - 1);
-        if rem > half || (rem == half && q & 1 == 1) {
+        let q = if rem > half || (rem == half && q & 1 == 1) {
             q + 1
         } else {
             q
-        }
+        };
+        q as u64
     };
     // q <= 10^13 < 2^53, so both operands are exact and the quotient is correctly rounded,
     // which is exactly what reading the decimal string back yields. (Through u64: converting
     // a u128 is a library call.)
-    let r = (q as u64 as f64) / 1e13;
+    let r = (q as f64) / 1e13;
     if x < 0.0 { -r } else { r }
 }
 
@@ -413,5 +423,87 @@ mod tests {
         // An exact tie: LuaJIT 2.1 prints ...563, the game's 2.0.5 (C runtime) ...562 (G181).
         assert_eq!(truncate13(1.0 + 1.0 / 16384.0), 1.000_061_035_156_2);
         assert_eq!(truncate13(-(1.0 + 1.0 / 16384.0)), -1.000_061_035_156_2);
+    }
+
+    #[test]
+    fn truncate13_fast_path_is_bit_exact() {
+        fn reference_lt1(x: f64) -> f64 {
+            if x.is_nan() {
+                return default_nan();
+            }
+            if x.is_infinite() || x == 0.0 {
+                return x;
+            }
+            let a = x.abs();
+            let bits = a.to_bits();
+            let biased = ((bits >> 52) & 0x7FF) as i32;
+            let frac = bits & ((1u64 << 52) - 1);
+            let (mant, exp) = if biased == 0 {
+                (frac, -1074)
+            } else {
+                (frac | (1u64 << 52), biased - 1075)
+            };
+            let shift = (-exp) as u32;
+            let scaled = u128::from(mant) * 10_000_000_000_000u128;
+            let q = if shift >= 128 {
+                0
+            } else {
+                let q = scaled >> shift;
+                let rem = scaled - (q << shift);
+                let half = 1u128 << (shift - 1);
+                if rem > half || (rem == half && q & 1 == 1) {
+                    q + 1
+                } else {
+                    q
+                }
+            };
+            let r = (q as u64 as f64) / 1e13;
+            if x < 0.0 { -r } else { r }
+        }
+
+        let mut cases: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(0x3FEF_FFFF_FFFF_FFFF), // largest double < 1.0
+            0.5,
+            0.25,
+            1.0 / 16384.0,
+            3.0 / 16384.0,
+            0.000_000_000_000_05,
+            0.000_000_000_000_15,
+            2f64.powi(-11),
+            2f64.powi(-12),
+            2f64.powi(-53),
+        ];
+        // Exhaustively sweep boundary shifts 53..=66 around 2^(-k).
+        for exp in 1..=20i32 {
+            let base = 2f64.powi(-exp);
+            let b = base.to_bits();
+            for d in [0u64, 1, 2, 3, (1 << 52) - 1] {
+                cases.push(f64::from_bits(b + d));
+                cases.push(-f64::from_bits(b + d));
+            }
+        }
+        // Pseudorandom sweep across (-1, 1).
+        let mut s: u64 = 0xdead_beef_0123_4567;
+        for _ in 0..20_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let x = (s >> 11) as f64 / ((1u64 << 53) as f64);
+            cases.push(x);
+            cases.push(-x);
+            cases.push(x * 2f64.powi(-10));
+        }
+        for x in cases {
+            assert_eq!(
+                truncate13(x).to_bits(),
+                reference_lt1(x).to_bits(),
+                "mismatch at {x:e} ({:#018x})",
+                x.to_bits()
+            );
+        }
     }
 }

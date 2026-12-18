@@ -243,6 +243,7 @@ pub fn set_base(current: Option<&Base>, front: CardId, initial: bool) -> Base {
 }
 
 /// `Card:get_nominal(mod)` for a base and `unique_val`.
+#[inline]
 pub fn nominal(base: &Base, stone: bool, unique_val: f64, suit_sort: bool) -> f64 {
     let mut mult = if suit_sort { 1000.0 } else { 1.0 };
     if stone {
@@ -963,6 +964,7 @@ impl Card {
     /// `Card:get_nominal(mod)` (card.lua:950): `mod_mult` is 1 for rank sorting, 1000 for suit
     /// sorting. Lua's `unique_val` (`1 - node_id/1603301`) comes from UI node ids, which follow
     /// creation order; the sort id stands in for the node id.
+    #[inline]
     pub fn get_nominal(&self, suit_sort: bool) -> f64 {
         let base = self.base.as_ref().expect("get_nominal on a playing card");
         let unique_val = 1.0 - f64::from(self.sort_id) / 1_603_301.0;
@@ -999,6 +1001,7 @@ impl Card {
     /// `card:is_suit(suit, nil, true)` for each flush suit, as hand-evaluation bits.
     ///
     /// [`Card::is_suit`]'s branches with `flush_calc` set, taken once for all four suits.
+    #[inline]
     pub fn flush_suits(&self, smeared: bool) -> u8 {
         let Some(base) = self.base.as_ref() else {
             return 0;
@@ -1006,11 +1009,14 @@ impl Card {
         if self.is_stone() {
             return 0;
         }
-        let wild = !self.debuff && self.name() == "Wild Card";
-        Suit::ALL
-            .into_iter()
-            .filter(|&s| wild || (smeared && base.suit.is_red() == s.is_red()) || base.suit == s)
-            .fold(0, |acc, s| acc | s.flush_bit())
+        if !self.debuff && self.center == centers::M_WILD {
+            return 0x0F;
+        }
+        if smeared {
+            if base.suit.is_red() { 0b1010 } else { 0b0101 }
+        } else {
+            base.suit.flush_bit()
+        }
     }
 
     /// `Card:is_face(from_boss)` (card.lua:964): `pareidolia` is `next(find_joker("Pareidolia"))`.

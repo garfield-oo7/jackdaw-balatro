@@ -18,6 +18,27 @@ use crate::rng::{Rng, shuffle};
 /// of the positions). Each cycle of the permutation moves its items once, plus one copy.
 pub(crate) fn permute<T: Copy>(items: &mut [T], order: &[usize]) {
     let n = items.len();
+    if n <= 64 {
+        let mut seen = 0u64;
+        for start in 0..n {
+            if (seen & (1u64 << start)) != 0 {
+                continue;
+            }
+            let first = items[start];
+            let mut k = start;
+            loop {
+                seen |= 1u64 << k;
+                let from = order[k];
+                if from == start {
+                    items[k] = first;
+                    break;
+                }
+                items[k] = items[from];
+                k = from;
+            }
+        }
+        return;
+    }
     let mut seen_inline = [false; 256];
     let mut seen_spill = Vec::new();
     let seen: &mut [bool] = if n <= seen_inline.len() {
@@ -840,6 +861,177 @@ impl Areas {
         permute(&mut self.lists[id as usize], order);
     }
 
+    /// Sort `Hand` in place for hands of up to 16 cards, matching `flow::sort_hand`'s exact
+    /// one-card-prefix insertion rule (including equal-key ties) and finite-nominal check.
+    pub(crate) fn sort_hand_small(&mut self, suit_sort: bool) {
+        let list = &mut self.lists[AreaId::Hand as usize];
+        let n = list.len();
+        debug_assert!((2..=16).contains(&n));
+        let cards = &self.cards;
+        let mut pairs = [(0.0f64, 0u32); 16];
+        for (p, &slot) in pairs[..n].iter_mut().zip(list.iter()) {
+            let key = cards[slot as usize].get_nominal(suit_sort);
+            assert!(!key.is_nan(), "nominals are finite");
+            *p = (key, slot);
+        }
+        // Match `sort_hand`'s original single-card-appended fast path: when the first `n - 1`
+        // cards are strictly descending, insert the last card at the first slot `<= last`
+        // (placing an equal last key before its equal).
+        if pairs[..n - 1].windows(2).all(|w| w[0].0 > w[1].0) {
+            let last = pairs[n - 1];
+            let at = pairs[..n - 1].partition_point(|&(k, _)| k > last.0);
+            if at != n - 1 {
+                list.copy_within(at..n - 1, at + 1);
+                list[at] = last.1;
+            }
+            return;
+        }
+        // Stable insertion sort descending (matches `slice::sort_by` on finite `f64` keys).
+        for i in 1..n {
+            let cur = pairs[i];
+            let mut j = i;
+            while j > 0 && cur.0 > pairs[j - 1].0 {
+                pairs[j] = pairs[j - 1];
+                j -= 1;
+            }
+            pairs[j] = cur;
+        }
+        for (dst, &(_, slot)) in list.iter_mut().zip(&pairs[..n]) {
+            *dst = slot;
+        }
+    }
+
+    /// Move cards at strictly ascending hand positions `sorted_pos` from `Hand` to `Play`,
+    /// updating `times_played` and `played_this_ante` in the same pass.
+    pub(crate) fn play_from_hand_positions(&mut self, sorted_pos: &[usize]) {
+        let mut hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
+        let play = &mut self.lists[AreaId::Play as usize];
+        play.reserve(sorted_pos.len());
+        let mut take_mask = 0u64;
+        for &pos in sorted_pos {
+            let slot = hand[pos];
+            let c = &mut self.cards[slot as usize];
+            if let Some(b) = c.base.as_mut() {
+                b.times_played += 1.0;
+            }
+            c.ability.played_this_ante = true;
+            land(c, AreaId::Play, false);
+            self.home[slot as usize] = AreaId::Play as u8;
+            play.push(slot);
+            if pos < 64 {
+                take_mask |= 1u64 << pos;
+            }
+        }
+        if hand.len() <= 64 {
+            let mut idx = 0usize;
+            hand.retain(|_| {
+                let keep = (take_mask & (1u64 << idx)) == 0;
+                idx += 1;
+                keep
+            });
+        } else {
+            let mut cur = 0usize;
+            let mut pi = 0usize;
+            hand.retain(|_| {
+                let drop = pi < sorted_pos.len() && sorted_pos[pi] == cur;
+                if drop {
+                    pi += 1;
+                }
+                cur += 1;
+                !drop
+            });
+        }
+        self.lists[AreaId::Hand as usize] = hand;
+    }
+
+    /// Move every card currently in `Play` to `Discard` in bulk (when none shattered/destroyed).
+    pub(crate) fn discard_all_play(&mut self) {
+        let mut play = std::mem::take(&mut self.lists[AreaId::Play as usize]);
+        for &slot in &play {
+            let c = &mut self.cards[slot as usize];
+            c.facing = Facing::Back;
+            self.home[slot as usize] = AreaId::Discard as u8;
+        }
+        let discard = &mut self.lists[AreaId::Discard as usize];
+        if discard.is_empty() {
+            std::mem::swap(discard, &mut play);
+        } else {
+            discard.extend_from_slice(&play);
+            play.clear();
+        }
+        self.lists[AreaId::Play as usize] = play;
+    }
+
+    /// Draw `count` cards from the top of `Deck` into `Hand` directly without building `Ids`.
+    pub(crate) fn draw_deck_to_hand_fast(&mut self, count: usize, stay_flipped: bool) {
+        let mut deck = std::mem::take(&mut self.lists[AreaId::Deck as usize]);
+        let n = deck.len();
+        let count = count.min(n);
+        if count > 0 {
+            let start = n - count;
+            for &slot in deck[start..].iter().rev() {
+                let c = &mut self.cards[slot as usize];
+                land(c, AreaId::Hand, stay_flipped);
+                self.home[slot as usize] = AreaId::Hand as u8;
+            }
+            self.lists[AreaId::Hand as usize].extend(deck[start..].iter().rev().copied());
+            deck.truncate(start);
+        }
+        self.lists[AreaId::Deck as usize] = deck;
+    }
+
+    /// Move cards at strictly ascending hand positions `sorted_pos` from `Hand` to `Discard`,
+    /// marking `ability.discarded = true` and `facing = Back` in one pass.
+    pub(crate) fn discard_from_hand_positions(&mut self, sorted_pos: &[usize]) {
+        let mut hand = std::mem::take(&mut self.lists[AreaId::Hand as usize]);
+        let mut discard = std::mem::take(&mut self.lists[AreaId::Discard as usize]);
+        let mut take_mask = 0u64;
+        for &pos in sorted_pos {
+            let slot = hand[pos];
+            let c = &mut self.cards[slot as usize];
+            c.ability.discarded = true;
+            c.facing = Facing::Back;
+            self.home[slot as usize] = AreaId::Discard as u8;
+            discard.push(slot);
+            if pos < 64 {
+                take_mask |= 1u64 << pos;
+            }
+        }
+        if hand.len() <= 64 {
+            let mut idx = 0usize;
+            hand.retain(|_| {
+                let keep = (take_mask & (1u64 << idx)) == 0;
+                idx += 1;
+                keep
+            });
+        } else {
+            let mut cur = 0usize;
+            let mut pi = 0usize;
+            hand.retain(|_| {
+                let drop = pi < sorted_pos.len() && sorted_pos[pi] == cur;
+                if drop {
+                    pi += 1;
+                }
+                cur += 1;
+                !drop
+            });
+        }
+        self.lists[AreaId::Hand as usize] = hand;
+        self.lists[AreaId::Discard as usize] = discard;
+    }
+
+    /// Clear `ability.forced_selection` on every playing card, scanning read-only first.
+    pub(crate) fn clear_forced_selection(&mut self) {
+        let mask = AreaId::PLAYING
+            .iter()
+            .fold(0u16, |m, &a| m | (1 << a as u16));
+        for (c, &h) in self.cards.iter_mut().zip(&self.home) {
+            if h != FREE && (mask & (1 << h)) != 0 && c.ability.forced_selection {
+                c.ability.forced_selection = false;
+            }
+        }
+    }
+
     /// Sort area `id` stably by `cmp`.
     pub fn sort_by(&mut self, id: AreaId, mut cmp: impl FnMut(&Card, &Card) -> std::cmp::Ordering) {
         let cards = &self.cards;
@@ -989,8 +1181,89 @@ impl Areas {
         debug_assert_ne!(from, to);
         let mut src = std::mem::take(&mut self.lists[from as usize]);
         let n = src.len();
+        if let Draw::Next(count) = draw {
+            let count = count.min(n);
+            let mut moved = Ids::from_slice(&[]);
+            if matches!(from.kind(), AreaType::Deck | AreaType::Discard) {
+                let start = n - count;
+                for &slot in src[start..].iter().rev() {
+                    let c = &mut self.cards[slot as usize];
+                    moved.push(c.sort_id);
+                    land(c, to, stay_flipped);
+                    self.home[slot as usize] = to as u8;
+                }
+                let dst = &mut self.lists[to as usize];
+                if to.kind() == AreaType::Deck {
+                    dst.splice(0..0, src[start..].iter().copied());
+                } else {
+                    dst.extend(src[start..].iter().rev().copied());
+                }
+                src.truncate(start);
+            } else {
+                for &slot in &src[..count] {
+                    let c = &mut self.cards[slot as usize];
+                    moved.push(c.sort_id);
+                    land(c, to, stay_flipped);
+                    self.home[slot as usize] = to as u8;
+                }
+                let dst = &mut self.lists[to as usize];
+                if to.kind() == AreaType::Deck {
+                    dst.splice(0..0, src[..count].iter().rev().copied());
+                } else {
+                    dst.extend_from_slice(&src[..count]);
+                }
+                src.drain(..count);
+            }
+            self.lists[from as usize] = src;
+            self.align(to);
+            return moved;
+        }
         // The positions in `from` of the cards that move, in the order they move.
         let mut order = Ids::from_slice(&[]);
+        let mut moved = Ids::from_slice(&[]);
+        if n <= 64 {
+            let mut taken = 0u64;
+            match draw {
+                Draw::Cards(ids) => {
+                    for &id in ids {
+                        if let Some(slot) = self.slot_of(id)
+                            && let Some(p) = src.iter().position(|&s| s as usize == slot)
+                            && (taken & (1u64 << p)) == 0
+                        {
+                            taken |= 1u64 << p;
+                            order.push(p as u32);
+                        }
+                    }
+                }
+                Draw::Next(_) => unreachable!(),
+            }
+            for &p in &order {
+                let slot = src[p as usize];
+                let c = &mut self.cards[slot as usize];
+                moved.push(c.sort_id);
+                land(c, to, stay_flipped);
+                self.home[slot as usize] = to as u8;
+            }
+            let dst = &mut self.lists[to as usize];
+            if to.kind() == AreaType::Deck {
+                dst.splice(0..0, order.iter().rev().map(|&p| src[p as usize]));
+            } else {
+                dst.extend(order.iter().map(|&p| src[p as usize]));
+            }
+            if order.len() == n {
+                src.clear();
+            } else {
+                let mut at = 0usize;
+                src.retain(|_| {
+                    let keep = (taken & (1u64 << at)) == 0;
+                    at += 1;
+                    keep
+                });
+            }
+            self.lists[from as usize] = src;
+            self.align(to);
+            return moved;
+        }
         let mut taken_inline = [false; 256];
         let mut taken_spill = Vec::new();
         let taken: &mut [bool] = if n <= taken_inline.len() {
@@ -1012,21 +1285,8 @@ impl Areas {
                     }
                 }
             }
-            Draw::Next(count) => {
-                let count = count.min(n);
-                for k in 0..count {
-                    // `remove_card()`: the last card of a deck or discard pile, else the first.
-                    let p = if matches!(from.kind(), AreaType::Deck | AreaType::Discard) {
-                        n - 1 - k
-                    } else {
-                        k
-                    };
-                    taken[p] = true;
-                    order.push(p as u32);
-                }
-            }
+            Draw::Next(_) => unreachable!(),
         }
-        let mut moved = Ids::from_slice(&[]);
         for &p in &order {
             let slot = src[p as usize];
             let c = &mut self.cards[slot as usize];
@@ -1041,11 +1301,15 @@ impl Areas {
         } else {
             dst.extend(order.iter().map(|&p| src[p as usize]));
         }
-        let mut at = 0;
-        src.retain(|_| {
-            at += 1;
-            !taken[at - 1]
-        });
+        if order.len() == n {
+            src.clear();
+        } else {
+            let mut at = 0;
+            src.retain(|_| {
+                at += 1;
+                !taken[at - 1]
+            });
+        }
         self.lists[from as usize] = src;
         self.align(to);
         moved
@@ -1414,5 +1678,31 @@ mod tests {
             into.check();
             assert_eq!(into, areas);
         }
+    }
+
+    #[test]
+    fn sort_hand_small_preserves_prefix_tie_rule() {
+        let mut tied = Areas::default();
+        let mut c1 = card(1, Facing::Front);
+        let mut c2 = card(2, Facing::Front);
+        c1.base.as_mut().unwrap().suit_nominal_original = 1e30;
+        c2.base.as_mut().unwrap().suit_nominal_original = 1e30;
+        tied.push(AreaId::Hand, c1);
+        tied.push(AreaId::Hand, c2);
+        tied.sort_hand_small(false);
+        assert_eq!(tied.hand()[0].sort_id, 2);
+        assert_eq!(tied.hand()[1].sort_id, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "nominals are finite")]
+    fn sort_hand_small_panics_on_nan_nominal() {
+        let mut areas = Areas::default();
+        let c1 = card(1, Facing::Front);
+        let mut c2 = card(2, Facing::Front);
+        c2.base.as_mut().unwrap().suit_nominal_original = f64::NAN;
+        areas.push(AreaId::Hand, c1);
+        areas.push(AreaId::Hand, c2);
+        areas.sort_hand_small(false);
     }
 }

@@ -8,6 +8,9 @@ a patch release only fixes them.
 
 ### Changed
 
+- Hand evaluation, scoring dispatch, standard `PlayHand`/`Discard` steps, round picks,
+  `lua::truncate13`, and `ActionTable::actions` run faster (~15% higher `rollout --deep`
+  throughput and >2x faster `PlayHand` steps). Every run plays identically.
 - `Game::debug_set_hand()` moves cards in place (~5x faster, zero allocations when warmed) and
   `Rng` shares its seed cache and stream map copy-on-write (`Rng` shrinks from 352 B to 56 B,
   speeding up `Game::clone` and `Game::clone_from` by ~25%). Behaviour and float bit identity
