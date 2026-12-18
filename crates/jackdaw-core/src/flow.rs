@@ -371,8 +371,28 @@ impl Game {
         // sort gives the same hand. After a draw only the new last card is out of place: move it
         // into position.
         let n = hand.len();
+        if (2..=16).contains(&n) {
+            let mut keys = [0.0; 16];
+            for (k, c) in keys[..n].iter_mut().zip(hand.iter()) {
+                *k = c.get_nominal(suit);
+            }
+            let (rest, last) = (&keys[..n - 1], keys[n - 1]);
+            if rest.windows(2).all(|w| w[0] > w[1]) {
+                let at = rest.partition_point(|&k| k > last);
+                self.gs.areas.move_card(AreaId::Hand, n - 1, at);
+                return;
+            }
+            let mut order = [0usize; 16];
+            for (i, slot) in order[..n].iter_mut().enumerate() {
+                *slot = i;
+            }
+            order[..n]
+                .sort_by(|&a, &b| keys[b].partial_cmp(&keys[a]).expect("nominals are finite"));
+            self.gs.areas.reorder(AreaId::Hand, &order[..n]);
+            return;
+        }
         let mut keys = [0.0; 64];
-        if (2..=keys.len()).contains(&n) {
+        if (17..=keys.len()).contains(&n) {
             for (k, c) in keys.iter_mut().zip(hand.iter()) {
                 *k = c.get_nominal(suit);
             }

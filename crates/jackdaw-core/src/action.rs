@@ -310,31 +310,26 @@ impl Game {
     }
 
     /// The hand's sort ids for a play or discard selection (BalatroBot highlights them).
-    fn select(&mut self, cards: &[usize]) -> Result<Vec<u32>, StepError> {
-        let hand = self.gs.areas.ids(AreaId::Hand);
+    fn select(&mut self, cards: &[usize]) -> Result<crate::area::Ids, StepError> {
+        let hand = self.gs.areas.hand();
         if cards.is_empty() {
             return illegal("select at least one card");
         }
         if cards.len() > HAND_HIGHLIGHT_LIMIT {
             return illegal("select at most five cards");
         }
-        let mut ids = Vec::with_capacity(cards.len());
+        let mut ids = crate::area::Ids::from_slice(&[]);
         for &i in cards {
-            let Some(&id) = hand.get(i) else {
+            let Some(c) = hand.get(i) else {
                 return illegal(format!("hand index {i} out of range"));
             };
-            if ids.contains(&id) {
+            if ids.contains(&c.sort_id) {
                 return illegal(format!("hand index {i} selected twice"));
             }
-            ids.push(id);
+            ids.push(c.sort_id);
         }
         // Cerulean Bell's card can't be unselected.
-        if let Some(forced) = self
-            .gs
-            .areas
-            .hand()
-            .iter()
-            .find(|c| c.ability.forced_selection)
+        if let Some(forced) = hand.iter().find(|c| c.ability.forced_selection)
             && !ids.contains(&forced.sort_id)
         {
             return illegal("the forced card (Cerulean Bell) must be selected");
@@ -354,7 +349,8 @@ impl Game {
                     return illegal("no hands left");
                 }
                 let ids = self.select(cards)?;
-                self.rt.highlighted = ids;
+                self.rt.highlighted.clear();
+                self.rt.highlighted.extend_from_slice(&ids);
                 self.play_cards_from_highlighted();
             }
             Action::Discard(cards) => {
@@ -363,7 +359,8 @@ impl Game {
                     return illegal("no discards left");
                 }
                 let ids = self.select(cards)?;
-                self.rt.highlighted = ids;
+                self.rt.highlighted.clear();
+                self.rt.highlighted.extend_from_slice(&ids);
                 self.parse_highlighted();
                 self.discard_cards_from_highlighted(false);
             }

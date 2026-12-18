@@ -261,20 +261,73 @@ pub struct EvalFlags {
 
 /// `get_X_same(num, hand)` for num 2, 3, 4 and 5 (in that order), from one pass over the hand.
 fn get_x_same_all(hand: &[EvalCard]) -> [Groups; 4] {
-    let mut count = [0usize; 15];
+    let mut ret = [Groups::default(); 4];
+    if hand.len() < 2 {
+        return ret;
+    }
+    let mut count = [0u8; 15];
+    let mut rank_mask = 0u16;
+    let mut max_count = 0u8;
+    if hand.len() <= 5 {
+        let mut at = [[0u8; 5]; 15];
+        for (i, c) in hand.iter().enumerate() {
+            if let Some(id) = c.id {
+                let id = id as usize;
+                let k = count[id] as usize;
+                at[id][k] = i as u8;
+                let n = count[id] + 1;
+                count[id] = n;
+                rank_mask |= 1u16 << id;
+                if n > max_count {
+                    max_count = n;
+                }
+            }
+        }
+        if max_count < 2 {
+            return ret;
+        }
+        let top = (max_count as usize).min(5);
+        for num in 2..=top {
+            let slot = &mut ret[num - 2];
+            let mut m = rank_mask;
+            while m != 0 {
+                let id = (15 - m.leading_zeros()) as usize;
+                m &= !(1u16 << id);
+                if count[id] as usize == num {
+                    let mut g = Group::default();
+                    for &i in &at[id][..num] {
+                        g.push(usize::from(i));
+                    }
+                    slot.push(g);
+                }
+            }
+        }
+        return ret;
+    }
     let mut at = [[0u8; MAX_CARDS]; 15];
     for (i, c) in hand.iter().enumerate() {
         if let Some(id) = c.id {
             let id = id as usize;
-            at[id][count[id]] = i as u8;
-            count[id] += 1;
+            at[id][count[id] as usize] = i as u8;
+            let n = count[id] + 1;
+            count[id] = n;
+            rank_mask |= 1u16 << id;
+            if n > max_count {
+                max_count = n;
+            }
         }
     }
-    // Lua keeps, per id, the group built from the first card of that id: its positions in order.
-    let mut ret = [Groups::default(); 4];
-    for (slot, num) in ret.iter_mut().zip(2..=5) {
-        for id in (1..=14).rev() {
-            if count[id] == num {
+    if max_count < 2 {
+        return ret;
+    }
+    let top = (max_count as usize).min(5);
+    for num in 2..=top {
+        let slot = &mut ret[num - 2];
+        let mut m = rank_mask;
+        while m != 0 {
+            let id = (15 - m.leading_zeros()) as usize;
+            m &= !(1u16 << id);
+            if count[id] as usize == num {
                 let mut g = Group::default();
                 for &i in &at[id][..num] {
                     g.push(usize::from(i));
@@ -290,6 +343,17 @@ fn get_flush(hand: &[EvalCard], flags: EvalFlags) -> Groups {
     let need = if flags.four_fingers { 4 } else { 5 };
     if hand.len() > 5 || hand.len() < need {
         return Groups::default();
+    }
+    if need == 5 {
+        let common = hand.iter().fold(0x0Fu8, |m, c| m & c.flush_suits);
+        if common == 0 {
+            return Groups::default();
+        }
+        let mut t = Group::default();
+        for i in 0..5 {
+            t.push(i);
+        }
+        return Groups::single(t);
     }
     for bit in 0..4 {
         let mut t = Group::default();
@@ -309,6 +373,24 @@ fn get_straight(hand: &[EvalCard], flags: EvalFlags) -> Groups {
     let need = if flags.four_fingers { 4 } else { 5 };
     if hand.len() > 5 || hand.len() < need {
         return Groups::default();
+    }
+    let mut rmask = 0u16;
+    for c in hand {
+        if let Some(id) = c.id
+            && id > 1
+            && id < 15
+        {
+            rmask |= 1u16 << id;
+        }
+    }
+    if (rmask.count_ones() as usize) < need {
+        return Groups::default();
+    }
+    if !flags.shortcut && need == 5 {
+        let ext = rmask | ((rmask >> 13) & 2);
+        if (ext & (ext >> 1) & (ext >> 2) & (ext >> 3) & (ext >> 4)) == 0 {
+            return Groups::default();
+        }
     }
     let mut ids = [Group::default(); 15];
     for (i, c) in hand.iter().enumerate() {

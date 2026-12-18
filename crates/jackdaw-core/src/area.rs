@@ -989,6 +989,43 @@ impl Areas {
         debug_assert_ne!(from, to);
         let mut src = std::mem::take(&mut self.lists[from as usize]);
         let n = src.len();
+        if let Draw::Next(count) = draw {
+            let count = count.min(n);
+            let mut moved = Ids::from_slice(&[]);
+            if matches!(from.kind(), AreaType::Deck | AreaType::Discard) {
+                let start = n - count;
+                for &slot in src[start..].iter().rev() {
+                    let c = &mut self.cards[slot as usize];
+                    moved.push(c.sort_id);
+                    land(c, to, stay_flipped);
+                    self.home[slot as usize] = to as u8;
+                }
+                let dst = &mut self.lists[to as usize];
+                if to.kind() == AreaType::Deck {
+                    dst.splice(0..0, src[start..].iter().copied());
+                } else {
+                    dst.extend(src[start..].iter().rev().copied());
+                }
+                src.truncate(start);
+            } else {
+                for &slot in &src[..count] {
+                    let c = &mut self.cards[slot as usize];
+                    moved.push(c.sort_id);
+                    land(c, to, stay_flipped);
+                    self.home[slot as usize] = to as u8;
+                }
+                let dst = &mut self.lists[to as usize];
+                if to.kind() == AreaType::Deck {
+                    dst.splice(0..0, src[..count].iter().rev().copied());
+                } else {
+                    dst.extend_from_slice(&src[..count]);
+                }
+                src.drain(..count);
+            }
+            self.lists[from as usize] = src;
+            self.align(to);
+            return moved;
+        }
         // The positions in `from` of the cards that move, in the order they move.
         let mut order = Ids::from_slice(&[]);
         let mut taken_inline = [false; 256];
@@ -1012,19 +1049,7 @@ impl Areas {
                     }
                 }
             }
-            Draw::Next(count) => {
-                let count = count.min(n);
-                for k in 0..count {
-                    // `remove_card()`: the last card of a deck or discard pile, else the first.
-                    let p = if matches!(from.kind(), AreaType::Deck | AreaType::Discard) {
-                        n - 1 - k
-                    } else {
-                        k
-                    };
-                    taken[p] = true;
-                    order.push(p as u32);
-                }
-            }
+            Draw::Next(_) => unreachable!(),
         }
         let mut moved = Ids::from_slice(&[]);
         for &p in &order {
