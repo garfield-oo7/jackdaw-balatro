@@ -8,6 +8,9 @@ a patch release only fixes them.
 
 ### Changed
 
+- `Areas` shares its card arena copy-on-write with inline small area lists and a compact
+  `BossCounts` table (~2.4x faster `Game::clone`, ~4.3x faster `Game::clone_from`, -98% clone
+  heap bytes). Public APIs and game results are unchanged.
 - Hand evaluation, scoring dispatch, standard `PlayHand`/`Discard` steps, round picks,
   `lua::truncate13`, and `ActionTable::actions` run faster (~15% higher `rollout --deep`
   throughput and >2x faster `PlayHand` steps). Every run plays identically.
