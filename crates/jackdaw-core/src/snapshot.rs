@@ -23,6 +23,26 @@ macro_rules! obj {
     }};
 }
 
+/// Build a `Value::Object` from strictly key-sorted pairs: objects with `<= 11` keys fit in a
+/// single `BTreeMap` leaf node (`B = 6`, `CAPACITY = 11`) with zero splits and zero temporary
+/// `Vec` allocation via direct insertion; larger objects use `Map::from_iter`'s dense bulk
+/// builder for fewer leaf allocations and faster drop.
+macro_rules! obj_sorted {
+    ($($k:expr => $v:expr),* $(,)?) => {{
+        let arr = [$((String::from($k), Value::from($v))),*];
+        debug_assert!(arr.windows(2).all(|w| w[0].0 < w[1].0));
+        if arr.len() <= 11 {
+            let mut m = Map::new();
+            for (k, v) in arr {
+                m.insert(k, v);
+            }
+            Value::Object(m)
+        } else {
+            Value::Object(Map::from_iter(arr))
+        }
+    }};
+}
+
 fn opt_val<T: Into<Value>>(x: Option<T>) -> Value {
     x.map_or(Value::Null, Into::into)
 }
@@ -65,15 +85,20 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 
 /// A number as JSON: finite values as numbers (integral ones as integers), the rest as
 /// `{"$f": ...}`.
+#[inline]
 pub fn num(x: f64) -> Value {
-    if x.is_nan() {
+    if x == 0.0 {
+        Value::from(0i64)
+    } else if x.is_finite() {
+        if x == x.trunc() && x.abs() < 9_007_199_254_740_992.0 {
+            Value::from(x as i64)
+        } else {
+            Value::from(x)
+        }
+    } else if x.is_nan() {
         obj!("$f" => "nan")
-    } else if x.is_infinite() {
-        obj!("$f" => if x > 0.0 { "inf" } else { "-inf" })
-    } else if x == x.trunc() && x.abs() < 9_007_199_254_740_992.0 {
-        Value::from(x as i64)
     } else {
-        Value::from(x)
+        obj!("$f" => if x > 0.0 { "inf" } else { "-inf" })
     }
 }
 
@@ -378,59 +403,72 @@ fn extra_from(v: Option<&Value>, center: CenterId, path: Path<'_>) -> Result<Ext
 
 pub(crate) fn ability_json(c: &Card) -> Value {
     let a = &c.ability;
-    let mut m = Map::new();
-    for (k, v) in [
-        ("mult", a.mult),
-        ("h_mult", a.h_mult),
-        ("h_x_mult", a.h_x_mult),
-        ("h_dollars", a.h_dollars),
-        ("p_dollars", a.p_dollars),
-        ("t_mult", a.t_mult),
-        ("t_chips", a.t_chips),
-        ("x_mult", a.x_mult),
-        ("h_size", a.h_size),
-        ("d_size", a.d_size),
-        ("extra_value", a.extra_value),
-        ("perma_bonus", a.perma_bonus),
-        ("bonus", a.bonus),
-        ("hands_played_at_create", a.hands_played_at_create),
-    ] {
-        m.insert(k.to_owned(), num(v));
-    }
-    m.insert("extra".to_owned(), extra_json(&a.extra));
-    m.insert(
-        "forced_selection".to_owned(),
-        if a.forced_selection {
-            Value::Bool(true)
-        } else {
-            Value::Null
-        },
-    );
-    for (k, v) in [
-        ("invis_rounds", a.invis_rounds),
-        ("caino_xmult", a.caino_xmult),
-        ("yorick_discards", a.yorick_discards),
-        ("burnt_hand", a.burnt_hand),
-        ("loyalty_remaining", a.loyalty_remaining),
-    ] {
-        if let Some(x) = v.get() {
-            m.insert(k.to_owned(), num(x));
+    let base_entries = [
+        ("bonus".to_owned(), num(a.bonus)),
+        ("d_size".to_owned(), num(a.d_size)),
+        ("extra".to_owned(), extra_json(&a.extra)),
+        ("extra_value".to_owned(), num(a.extra_value)),
+        (
+            "forced_selection".to_owned(),
+            if a.forced_selection {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        ),
+        ("h_dollars".to_owned(), num(a.h_dollars)),
+        ("h_mult".to_owned(), num(a.h_mult)),
+        ("h_size".to_owned(), num(a.h_size)),
+        ("h_x_mult".to_owned(), num(a.h_x_mult)),
+        (
+            "hands_played_at_create".to_owned(),
+            num(a.hands_played_at_create),
+        ),
+        ("mult".to_owned(), num(a.mult)),
+        ("p_dollars".to_owned(), num(a.p_dollars)),
+        ("perma_bonus".to_owned(), num(a.perma_bonus)),
+        ("t_chips".to_owned(), num(a.t_chips)),
+        ("t_mult".to_owned(), num(a.t_mult)),
+        ("x_mult".to_owned(), num(a.x_mult)),
+    ];
+    let mut m = Map::from_iter(base_entries);
+    if a.invis_rounds.is_some()
+        || a.caino_xmult.is_some()
+        || a.yorick_discards.is_some()
+        || a.burnt_hand.is_some()
+        || a.loyalty_remaining.is_some()
+        || a.to_do_poker_hand.is_some()
+        || a.couponed
+        || a.played_this_ante
+        || a.perma_debuff
+        || a.queue_negative_removal
+    {
+        for (k, v) in [
+            ("invis_rounds", a.invis_rounds),
+            ("caino_xmult", a.caino_xmult),
+            ("yorick_discards", a.yorick_discards),
+            ("burnt_hand", a.burnt_hand),
+            ("loyalty_remaining", a.loyalty_remaining),
+        ] {
+            if let Some(x) = v.get() {
+                m.insert(k.to_owned(), num(x));
+            }
         }
-    }
-    if let Some(h) = a.to_do_poker_hand {
-        m.insert("to_do_poker_hand".to_owned(), Value::from(h.name()));
-    }
-    if a.couponed {
-        m.insert("couponed".to_owned(), Value::Bool(true));
-    }
-    if a.played_this_ante {
-        m.insert("played_this_ante".to_owned(), Value::Bool(true));
-    }
-    if a.perma_debuff {
-        m.insert("perma_debuff".to_owned(), Value::Bool(true));
-    }
-    if a.queue_negative_removal {
-        m.insert("queue_negative_removal".to_owned(), Value::Bool(true));
+        if let Some(h) = a.to_do_poker_hand {
+            m.insert("to_do_poker_hand".to_owned(), Value::from(h.name()));
+        }
+        if a.couponed {
+            m.insert("couponed".to_owned(), Value::Bool(true));
+        }
+        if a.played_this_ante {
+            m.insert("played_this_ante".to_owned(), Value::Bool(true));
+        }
+        if a.perma_debuff {
+            m.insert("perma_debuff".to_owned(), Value::Bool(true));
+        }
+        if a.queue_negative_removal {
+            m.insert("queue_negative_removal".to_owned(), Value::Bool(true));
+        }
     }
     Value::Object(m)
 }
@@ -535,16 +573,16 @@ pub fn card_json(c: &Card) -> Value {
 
 fn card_json_with(c: &Card, force_front: bool) -> Value {
     let base = c.base.as_ref().map_or(Value::Null, |b| {
-        obj!(
-            "suit" => b.suit.name(),
-            "value" => b.value.name(),
+        obj_sorted!(
+            "face_nominal" => num(b.face_nominal()),
             "id" => b.id(),
             "nominal" => num(b.nominal()),
+            "original_value" => opt_val(b.original_value.map(Rank::name)),
+            "suit" => b.suit.name(),
             "suit_nominal" => num(b.suit_nominal()),
             "suit_nominal_original" => num(b.suit_nominal_original),
-            "face_nominal" => num(b.face_nominal()),
-            "original_value" => opt_val(b.original_value.map(Rank::name)),
             "times_played" => num(b.times_played),
+            "value" => b.value.name(),
         )
     });
     let facing = if force_front {
@@ -555,31 +593,31 @@ fn card_json_with(c: &Card, force_front: bool) -> Value {
             Facing::Back => "back",
         }
     };
-    let costs = obj!(
+    let costs = obj_sorted!(
         "base_cost" => num(c.base_cost),
-        "extra_cost" => num(c.extra_cost),
         "cost" => num(c.cost),
+        "extra_cost" => num(c.extra_cost),
         "sell_cost" => num(c.sell_cost),
     );
-    let stickers = obj!(
+    let stickers = obj_sorted!(
         "eternal" => c.ability.eternal,
-        "perishable" => c.ability.perishable,
         "perish_tally" => if c.ability.perishable { opt_num(c.ability.perish_tally.get()) } else { Value::Null },
-        "rental" => c.ability.rental,
+        "perishable" => c.ability.perishable,
         "pinned" => c.pinned,
+        "rental" => c.ability.rental,
     );
-    obj!(
-        "sort_id" => c.sort_id,
-        "center" => c.center.key(),
-        "front" => opt_val(c.base.as_ref().map(|b| b.front.get().key)),
-        "base" => base,
+    obj_sorted!(
         "ability" => ability_json(c),
-        "edition" => edition_json(&c.edition),
-        "seal" => opt_val(c.seal.map(Seal::name)),
-        "debuff" => c.debuff,
         "added_to_deck" => c.added_to_deck,
-        "facing" => facing,
+        "base" => base,
+        "center" => c.center.key(),
         "costs" => costs,
+        "debuff" => c.debuff,
+        "edition" => edition_json(&c.edition),
+        "facing" => facing,
+        "front" => opt_val(c.base.as_ref().map(|b| b.front.get().key)),
+        "seal" => opt_val(c.seal.map(Seal::name)),
+        "sort_id" => c.sort_id,
         "stickers" => stickers,
     )
 }
@@ -769,9 +807,9 @@ pub(crate) fn hands_json(gs: &GameState) -> Value {
                 let s = gs.hand(h);
                 (
                     h.name().to_owned(),
-                    obj!(
-                        "level" => num(s.level),
+                    obj_sorted!(
                         "chips" => num(s.chips),
+                        "level" => num(s.level),
                         "mult" => num(s.mult),
                         "played" => num(s.played),
                         "played_this_round" => num(s.played_this_round),
@@ -878,10 +916,10 @@ fn area_json(gs: &GameState, a: AreaId) -> Value {
 /// The snapshot's `pack` section.
 fn pack_json(gs: &GameState) -> Value {
     gs.pack.as_ref().map_or(Value::Null, |p| {
-        obj!(
-            "kind" => p.kind.as_str(),
+        obj_sorted!(
             "choices_remaining" => num(p.choices_remaining),
             "dealt" => Value::Array(dealt_held(gs).into_iter().map(Value::from).collect()),
+            "kind" => p.kind.as_str(),
             "return_phase" => p.return_phase.name(),
         )
     })
@@ -1026,35 +1064,35 @@ pub fn view(gs: &GameState, name: &str) -> Option<Value> {
 
 /// A snapshot of the whole run.
 pub fn export(gs: &GameState) -> Value {
-    obj!(
-        "schema" => SCHEMA,
-        "phase" => gs.phase.name(),
-        "run" => run_json(gs),
-        "game" => game_json(gs),
-        "starting_params" => starting_params_json(gs),
-        "modifiers" => modifiers_json(gs),
-        "round_resets" => round_resets_json(gs),
-        "current_round" => current_round_json(gs),
-        "round_bonus" => round_bonus_json(gs),
-        "blind" => blind_json(gs),
-        "hands" => hands_json(gs),
-        "tags" => Value::Array(gs.tags.iter().map(|t| obj!("key" => t.id.key())).collect()),
-        "sets" => sets_json(gs),
-        "consumeable_usage" => consumeable_usage_json(gs),
+    obj_sorted!(
         "areas" => areas_json(gs),
+        "blind" => blind_json(gs),
+        "consumeable_usage" => consumeable_usage_json(gs),
+        "current_round" => current_round_json(gs),
+        "game" => game_json(gs),
+        "hands" => hands_json(gs),
+        "modifiers" => modifiers_json(gs),
         "pack" => pack_json(gs),
+        "phase" => gs.phase.name(),
         "rng" => rng_json(gs),
+        "round_bonus" => round_bonus_json(gs),
+        "round_resets" => round_resets_json(gs),
+        "run" => run_json(gs),
+        "schema" => SCHEMA,
+        "sets" => sets_json(gs),
         "sim" => sim_json(gs),
+        "starting_params" => starting_params_json(gs),
+        "tags" => Value::Array(gs.tags.iter().map(|t| obj!("key" => t.id.key())).collect()),
     )
 }
 
 /// The snapshot's `run` section.
 fn run_json(gs: &GameState) -> Value {
-    obj!(
-        "seed" => gs.rng.seed_str(),
+    obj_sorted!(
         "back" => gs.back.key(),
-        "stake" => num(gs.stake),
         "challenge" => opt_val(gs.challenge.as_deref()),
+        "seed" => gs.rng.seed_str(),
+        "stake" => num(gs.stake),
         "win_ante" => num(gs.win_ante),
         "won" => gs.won,
     )
@@ -1062,40 +1100,27 @@ fn run_json(gs: &GameState) -> Value {
 
 /// The snapshot's `game` section.
 fn game_json(gs: &GameState) -> Value {
-    obj!(
-        "dollars" => num(gs.dollars),
-        "chips" => num(gs.chips),
-        "round" => num(gs.round),
-        "skips" => num(gs.skips),
-        "hands_played" => num(gs.hands_played),
-        "unused_discards" => num(gs.unused_discards),
-        "interest_cap" => num(gs.interest_cap),
-        "interest_amount" => num(gs.interest_amount),
-        "discount_percent" => num(gs.discount_percent),
-        "inflation" => num(gs.inflation),
-        "rental_rate" => num(gs.rental_rate),
+    obj_sorted!(
         "bankrupt_at" => num(gs.bankrupt_at),
         "base_reroll_cost" => num(gs.base_reroll_cost),
+        "blind_on_deck" => opt_val(gs.blind_on_deck.map(BlindSlot::name)),
+        "chips" => num(gs.chips),
+        "consumable_slots" => num(gs.consumable_slots),
+        "discount_percent" => num(gs.discount_percent),
+        "dollars" => num(gs.dollars),
+        "ecto_minus" => num(gs.ecto_minus),
         "edition_rate" => num(gs.edition_rate),
-        "joker_rate" => num(gs.joker_rate),
-        "tarot_rate" => num(gs.tarot_rate),
-        "planet_rate" => num(gs.planet_rate),
-        "spectral_rate" => num(gs.spectral_rate),
-        "playing_card_rate" => num(gs.playing_card_rate),
-        "probabilities_normal" => num(gs.probabilities_normal),
+        "first_shop_buffoon" => gs.first_shop_buffoon,
         "hand_size" => num(gs.hand_size),
         "hand_sort" => gs.hand_sort.name(),
+        "hands_played" => num(gs.hands_played),
+        "inflation" => num(gs.inflation),
+        "interest_amount" => num(gs.interest_amount),
+        "interest_cap" => num(gs.interest_cap),
+        "joker_rate" => num(gs.joker_rate),
         "joker_slots" => num(gs.joker_slots),
-        "consumable_slots" => num(gs.consumable_slots),
-        "starting_deck_size" => num(gs.starting_deck_size),
-        "last_tarot_planet" => opt_val(gs.last_tarot_planet.map(CenterId::key)),
         "last_hand_played" => opt_val(gs.last_hand_played.map(HandType::name)),
-        "pack_size" => num(gs.pack_size),
-        "ecto_minus" => num(gs.ecto_minus),
-        "perishable_rounds" => num(gs.perishable_rounds),
-        "blind_on_deck" => opt_val(gs.blind_on_deck.map(BlindSlot::name)),
-        "shop_joker_max" => num(gs.shop_joker_max),
-        "first_shop_buffoon" => gs.first_shop_buffoon,
+        "last_tarot_planet" => opt_val(gs.last_tarot_planet.map(CenterId::key)),
         "orbital_choices" => Value::Object(
             gs.orbital_choices
                 .iter()
@@ -1109,23 +1134,36 @@ fn game_json(gs: &GameState) -> Value {
                 })
                 .collect(),
         ),
+        "pack_size" => num(gs.pack_size),
+        "perishable_rounds" => num(gs.perishable_rounds),
+        "planet_rate" => num(gs.planet_rate),
+        "playing_card_rate" => num(gs.playing_card_rate),
+        "probabilities_normal" => num(gs.probabilities_normal),
+        "rental_rate" => num(gs.rental_rate),
+        "round" => num(gs.round),
+        "shop_joker_max" => num(gs.shop_joker_max),
+        "skips" => num(gs.skips),
+        "spectral_rate" => num(gs.spectral_rate),
+        "starting_deck_size" => num(gs.starting_deck_size),
+        "tarot_rate" => num(gs.tarot_rate),
+        "unused_discards" => num(gs.unused_discards),
     )
 }
 
 /// The snapshot's `starting_params` section.
 fn starting_params_json(gs: &GameState) -> Value {
     let sp = &gs.starting_params;
-    obj!(
-        "dollars" => num(sp.dollars),
-        "hand_size" => num(sp.hand_size),
-        "discards" => num(sp.discards),
-        "hands" => num(sp.hands),
-        "reroll_cost" => num(sp.reroll_cost),
-        "joker_slots" => num(sp.joker_slots),
-        "consumable_slots" => num(sp.consumable_slots),
+    obj_sorted!(
         "ante_scaling" => num(sp.ante_scaling),
-        "no_faces" => sp.no_faces,
+        "consumable_slots" => num(sp.consumable_slots),
+        "discards" => num(sp.discards),
+        "dollars" => num(sp.dollars),
         "erratic_suits_and_ranks" => sp.erratic_suits_and_ranks,
+        "hand_size" => num(sp.hand_size),
+        "hands" => num(sp.hands),
+        "joker_slots" => num(sp.joker_slots),
+        "no_faces" => sp.no_faces,
+        "reroll_cost" => num(sp.reroll_cost),
     )
 }
 
@@ -1159,50 +1197,71 @@ fn round_resets_json(gs: &GameState) -> Value {
             "Big" => opt_val(tags[1].map(TagId::key)),
         )
     });
-    obj!(
-        "hands" => num(rr.hands),
-        "discards" => num(rr.discards),
-        "reroll_cost" => num(rr.reroll_cost),
-        "temp_reroll_cost" => opt_num(rr.temp_reroll_cost),
-        "temp_handsize" => opt_num(rr.temp_handsize),
+    obj_sorted!(
         "ante" => num(rr.ante),
         "blind_ante" => num(rr.blind_ante),
-        "blind_states" => Value::Object(blind_states),
         "blind_choices" => Value::Object(choices),
+        "blind_states" => Value::Object(blind_states),
         "blind_tags" => blind_tags,
         "boss_rerolled" => rr.boss_rerolled,
+        "discards" => num(rr.discards),
+        "hands" => num(rr.hands),
+        "reroll_cost" => num(rr.reroll_cost),
+        "temp_handsize" => opt_num(rr.temp_handsize),
+        "temp_reroll_cost" => opt_num(rr.temp_reroll_cost),
     )
 }
 
 /// The snapshot's `current_round` section.
 fn current_round_json(gs: &GameState) -> Value {
     let cr = &gs.current_round;
-    obj!(
-        "hands_left" => num(cr.hands_left),
-        "hands_played" => num(cr.hands_played),
+    obj_sorted!(
+        "ancient_card" => obj_sorted!("suit" => opt_val(cr.ancient_card.map(Suit::name))),
+        "castle_card" => obj_sorted!("suit" => cr.castle_card.name()),
         "discards_left" => num(cr.discards_left),
         "discards_used" => num(cr.discards_used),
+        "free_rerolls" => num(cr.free_rerolls),
+        "hands_left" => num(cr.hands_left),
+        "hands_played" => num(cr.hands_played),
+        "idol_card" => obj_sorted!("id" => cr.idol_card.1.id(), "rank" => cr.idol_card.1.name(), "suit" => cr.idol_card.0.name()),
+        "jokers_purchased" => num(cr.jokers_purchased),
+        "mail_card" => obj_sorted!("id" => cr.mail_card.id(), "rank" => cr.mail_card.name()),
+        "most_played_poker_hand" => cr.most_played_poker_hand.name(),
         "reroll_cost" => num(cr.reroll_cost),
         "reroll_cost_increase" => num(cr.reroll_cost_increase),
-        "free_rerolls" => num(cr.free_rerolls),
-        "jokers_purchased" => num(cr.jokers_purchased),
         "voucher" => opt_val(cr.voucher.map(CenterId::key)),
-        "most_played_poker_hand" => cr.most_played_poker_hand.name(),
-        "idol_card" => obj!("suit" => cr.idol_card.0.name(), "rank" => cr.idol_card.1.name(), "id" => cr.idol_card.1.id()),
-        "mail_card" => obj!("rank" => cr.mail_card.name(), "id" => cr.mail_card.id()),
-        "ancient_card" => obj!("suit" => opt_val(cr.ancient_card.map(Suit::name))),
-        "castle_card" => obj!("suit" => cr.castle_card.name()),
     )
 }
 
 /// The snapshot's `round_bonus` section.
 fn round_bonus_json(gs: &GameState) -> Value {
-    obj!("next_hands" => num(gs.round_bonus.next_hands), "discards" => num(gs.round_bonus.discards))
+    obj_sorted!("discards" => num(gs.round_bonus.discards), "next_hands" => num(gs.round_bonus.next_hands))
 }
 
 /// The snapshot's `sets` section.
 fn sets_json(gs: &GameState) -> Value {
-    obj!(
+    obj_sorted!(
+        "banned_keys" => Value::Array(
+            gs.sets
+                .banned_keys
+                .iter()
+                .map(|k| Value::String(k.clone()))
+                .collect(),
+        ),
+        "bosses_used" => Value::Object(
+            gs.sets
+                .bosses_used
+                .iter()
+                .map(|(b, v)| (b.key().to_owned(), num(v)))
+                .collect(),
+        ),
+        "pool_flags" => Value::Object(
+            gs.sets
+                .pool_flags
+                .iter()
+                .map(|(k, v)| (k.clone(), lua_value_json(v)))
+                .collect(),
+        ),
         "used_jokers" => Value::Array(
             gs.sets
                 .used_jokers
@@ -1220,34 +1279,13 @@ fn sets_json(gs: &GameState) -> Value {
                 .map(Value::from)
                 .collect(),
         ),
-        "banned_keys" => Value::Array(
-            gs.sets
-                .banned_keys
-                .iter()
-                .map(|k| Value::String(k.clone()))
-                .collect(),
-        ),
-        "pool_flags" => Value::Object(
-            gs.sets
-                .pool_flags
-                .iter()
-                .map(|(k, v)| (k.clone(), lua_value_json(v)))
-                .collect(),
-        ),
-        "bosses_used" => Value::Object(
-            gs.sets
-                .bosses_used
-                .iter()
-                .map(|(b, v)| (b.key().to_owned(), num(v)))
-                .collect(),
-        ),
     )
 }
 
 /// The snapshot's `consumeable_usage` section.
 fn consumeable_usage_json(gs: &GameState) -> Value {
     let u = &gs.consumeable_usage;
-    obj!(
+    obj_sorted!(
         "by_key" => Value::Object(u.by_key.iter().map(|(k, v)| ((*k).to_owned(), num(*v))).collect()),
         "totals" => Value::Object(u.totals.iter().map(|(k, v)| (k.clone(), num(*v))).collect()),
     )
@@ -1260,9 +1298,9 @@ fn rng_json(gs: &GameState) -> Value {
         .streams()
         .map(|(k, v)| (k.to_owned(), num(v)))
         .collect();
-    obj!(
-        "seed" => gs.rng.seed_str(),
+    obj_sorted!(
         "hashed_seed" => num(gs.rng.hashed_seed()),
+        "seed" => gs.rng.seed_str(),
         "streams" => Value::Object(streams),
     )
 }
@@ -1270,16 +1308,16 @@ fn rng_json(gs: &GameState) -> Value {
 /// The snapshot's `sim` section.
 fn sim_json(gs: &GameState) -> Value {
     let sim = &gs.sim;
-    obj!(
-        "next_sort_id" => sim.next_sort_id,
-        "pending_tag_packs" => Value::Array(sim.pending_tag_packs.iter().map(|c| Value::from(c.key())).collect()),
-        "pending_deck_bottom" => cards_json(&sim.pending_deck_bottom),
-        "shop_d6ed" => sim.shop_d6ed,
-        "shop_free" => sim.shop_free,
+    obj_sorted!(
         "hand_last_poll_size" => num(sim.hand_last_poll_size),
         "last_blind_was_boss" => sim.last_blind_was_boss,
-        "pending_cashout" => num(sim.pending_cashout),
         "last_score" => last_score_json(gs),
+        "next_sort_id" => sim.next_sort_id,
+        "pending_cashout" => num(sim.pending_cashout),
+        "pending_deck_bottom" => cards_json(&sim.pending_deck_bottom),
+        "pending_tag_packs" => Value::Array(sim.pending_tag_packs.iter().map(|c| Value::from(c.key())).collect()),
+        "shop_d6ed" => sim.shop_d6ed,
+        "shop_free" => sim.shop_free,
         "tag_history" => Value::Array(sim.tag_history.iter().map(|t| Value::from(t.key())).collect()),
     )
 }
