@@ -12,6 +12,7 @@ use crate::hand_eval::{EvalCard, EvalCards, EvalFlags, HandType};
 use crate::joker::{
     Ctx, HOOK_AFTER, HOOK_BEFORE, HOOK_DEBUFFED, HOOK_DESTROYING, HOOK_IND_HAND, HOOK_IND_PLAY,
     HOOK_MUTATES_SCORE, HOOK_OTHER_JOKER, HOOK_REMOVE_CARDS, HOOK_REP_HAND, HOOK_REP_PLAY, Kind,
+    UndoKind,
 };
 use crate::lua;
 use crate::state::LastScore;
@@ -114,6 +115,8 @@ pub fn mod_mult(m: f64) -> f64 {
     m
 }
 
+pub(crate) const MAX_UNDO_JOKERS: usize = 16;
+
 /// Precomputed per-board scoring metadata shared across all combos of one hand (or all draws of
 /// a discard menu): avoids re-scanning `jokers`, `consumables`, `blind`, `modifiers`, `tags`, and
 /// `has_update_cards` on every combo.
@@ -126,8 +129,15 @@ pub struct ScorePlan {
     pub(crate) splash: bool,
     pub(crate) has_update_cards: bool,
     pub(crate) can_score_only: bool,
+    pub(crate) can_undo_jokers: bool,
     pub(crate) can_undo_base: bool,
     pub(crate) readonly_base: bool,
+    pub(crate) undo_jokers: [(u32, UndoKind); MAX_UNDO_JOKERS],
+    pub(crate) undo_joker_len: u8,
+    pub(crate) undo_played_perma: bool,
+    pub(crate) undo_queue: bool,
+    pub(crate) undo_blind: bool,
+    pub(crate) undo_needs_roll_bound: bool,
     pub(crate) jokers_ids: Ids,
     pub(crate) consumables_ids: Ids,
 }
@@ -140,8 +150,33 @@ impl Game {
         let (mut four_fingers, mut shortcut, mut smeared, mut splash) =
             (false, false, false, false);
         let mut hooks = 0u16;
+        let mut can_undo_jokers = true;
+        let mut undo_jokers = [(0u32, UndoKind::Clean); MAX_UNDO_JOKERS];
+        let mut undo_joker_len = 0usize;
+        let mut undo_played_perma = false;
+        let mut undo_queue = false;
+        let mut undo_needs_roll_bound = false;
+        let mut record_undo = |sort_id: u32, kind: UndoKind| match kind {
+            UndoKind::Clean | UndoKind::Copy => {}
+            UndoKind::Mult | UndoKind::XMult | UndoKind::ExtraChips | UndoKind::Loyalty => {
+                if undo_joker_len < MAX_UNDO_JOKERS {
+                    undo_jokers[undo_joker_len] = (sort_id, kind);
+                    undo_joker_len += 1;
+                } else {
+                    can_undo_jokers = false;
+                }
+            }
+            UndoKind::QueueOnly => undo_queue = true,
+            UndoKind::PlayedPerma => undo_played_perma = true,
+            UndoKind::RollBoundOnly => {
+                undo_needs_roll_bound = true;
+                undo_queue = true;
+            }
+            UndoKind::Irreversible => can_undo_jokers = false,
+        };
         for j in self.gs.areas.jokers() {
             hooks |= crate::joker::center_score_hooks(j.center);
+            record_undo(j.sort_id, crate::joker::center_undo_kind(j.center));
             if !j.debuff {
                 match j.center {
                     jackdaw_data::centers::J_FOUR_FINGERS => four_fingers = true,
@@ -162,6 +197,7 @@ impl Game {
             if c.is_joker() {
                 hooks |=
                     crate::joker::center_score_hooks(c.center) & (HOOK_BEFORE | HOOK_MUTATES_SCORE);
+                record_undo(c.sort_id, crate::joker::center_undo_kind(c.center));
                 consumables_affect_score = true;
             } else if c.edition.is_some()
                 || (has_observatory && c.set() == jackdaw_data::CenterSet::Planet)
@@ -188,13 +224,10 @@ impl Game {
             && !self.trace.enabled
             && !self.playing_cards().any(|c| c.ability.forced_selection)
             && !matches!(active_boss, "The Hook" | "Crimson Heart" | "The Tooth");
-        let blind_mutates = self.gs.blind.as_ref().is_some_and(|b| {
+        let undo_blind = self.gs.blind.as_ref().is_some_and(|b| {
             !b.disabled && matches!(active_boss, "The Eye" | "The Mouth" | "The Arm" | "The Ox")
         });
-        let can_undo_base = can_score_only
-            && !blind_mutates
-            && !has_update_cards
-            && (hooks & (HOOK_BEFORE | HOOK_MUTATES_SCORE)) == 0;
+        let can_undo_base = can_score_only && !has_update_cards && can_undo_jokers;
         let standard_blind = self.gs.blind.as_ref().is_none_or(|b| {
             b.disabled
                 || matches!(
@@ -215,8 +248,15 @@ impl Game {
             splash,
             has_update_cards,
             can_score_only,
+            can_undo_jokers,
             can_undo_base,
             readonly_base,
+            undo_jokers,
+            undo_joker_len: undo_joker_len as u8,
+            undo_played_perma,
+            undo_queue,
+            undo_blind,
+            undo_needs_roll_bound,
             jokers_ids,
             consumables_ids,
         }
@@ -230,14 +270,7 @@ impl Game {
         if plan.has_update_cards {
             self.update_cards();
             plan.has_update_cards = false;
-            if plan.can_score_only && (plan.hooks & (HOOK_BEFORE | HOOK_MUTATES_SCORE)) == 0 {
-                let active_boss = self.active_boss_name();
-                let blind_mutates = self.gs.blind.as_ref().is_some_and(|b| {
-                    !b.disabled
-                        && matches!(active_boss, "The Eye" | "The Mouth" | "The Arm" | "The Ox")
-                });
-                plan.can_undo_base = !blind_mutates;
-            }
+            plan.can_undo_base = plan.can_score_only && plan.can_undo_jokers;
         }
         plan
     }
@@ -268,10 +301,7 @@ impl Game {
             },
         );
         let text = info.hand?;
-        let mut score_mask = 0u8;
-        for &i in info.scoring.as_slice() {
-            score_mask |= 1u8 << i;
-        }
+        let mut score_mask = info.scoring_mask as u8;
         for (i, &c) in played[..n].iter().enumerate() {
             if c.is_stone() {
                 score_mask |= 1u8 << i;
@@ -395,31 +425,18 @@ impl Game {
         let mut scoring = Ids::from_slice(&[]);
         if plan.splash {
             scoring = full_hand.clone();
-        } else if full_hand.len() <= 8 {
-            let mut mask = 0u8;
-            for &i in info.scoring.as_slice() {
-                mask |= 1u8 << i;
-            }
+        } else {
+            let mut mask = info.scoring_mask;
             for (i, c) in self.gs.areas.play().iter().enumerate() {
                 if c.is_stone() {
-                    mask |= 1u8 << i;
+                    mask |= 1u16 << i;
                 }
             }
             for (i, &id) in full_hand.iter().enumerate() {
-                if (mask & (1u8 << i)) != 0 {
+                if (mask & (1u16 << i)) != 0 {
                     scoring.push(id);
                 }
             }
-        } else {
-            for &i in info.scoring.as_slice() {
-                scoring.push(full_hand[i as usize]);
-            }
-            for c in self.gs.areas.play() {
-                if c.is_stone() && !scoring.contains(&c.sort_id) {
-                    scoring.push(c.sort_id);
-                }
-            }
-            scoring.sort_by_key(|id| full_hand.iter().position(|p| p == id));
         }
         let s = Scoring {
             full_hand,
@@ -948,31 +965,18 @@ impl Game {
         let mut scoring = Ids::from_slice(&[]);
         if splash {
             scoring = full_hand.clone();
-        } else if full_hand.len() <= 8 {
-            let mut mask = 0u8;
-            for &i in info.scoring.as_slice() {
-                mask |= 1u8 << i;
-            }
+        } else {
+            let mut mask = info.scoring_mask;
             for (i, c) in self.gs.areas.play().iter().enumerate() {
                 if c.is_stone() {
-                    mask |= 1u8 << i;
+                    mask |= 1u16 << i;
                 }
             }
             for (i, &id) in full_hand.iter().enumerate() {
-                if (mask & (1u8 << i)) != 0 {
+                if (mask & (1u16 << i)) != 0 {
                     scoring.push(id);
                 }
             }
-        } else {
-            for &i in info.scoring.as_slice() {
-                scoring.push(full_hand[i as usize]);
-            }
-            for c in self.gs.areas.play() {
-                if c.is_stone() && !scoring.contains(&c.sort_id) {
-                    scoring.push(c.sort_id);
-                }
-            }
-            scoring.sort_by_key(|id| full_hand.iter().position(|p| p == id));
         }
         let s = Scoring {
             full_hand,

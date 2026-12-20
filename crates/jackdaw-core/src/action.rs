@@ -474,23 +474,83 @@ impl Game {
         if !plan.can_undo_base {
             return None;
         }
+        if plan.undo_needs_roll_bound && self.gs.rng.bound().is_none() {
+            return None;
+        }
+        let mut has_lucky = false;
         let hand = self.gs.areas.hand();
         for &pos in sorted_pos {
             let c = &hand[pos];
             if !c.debuff && c.effect() == Some("Lucky Card") {
-                return None;
+                if self.gs.rng.bound().is_none() {
+                    return None;
+                }
+                has_lucky = true;
             }
         }
         let old_hands_left = self.gs.current_round.hands_left;
         let old_triggered = self.gs.blind.as_ref().map(|b| b.triggered);
         let old_dollar_buf = self.rt.dollar_buffer;
+        let old_cons_buf = self.rt.consumeable_buffer;
         let old_state = (self.rt.state, self.rt.state_complete);
         let saved_hand = self.gs.areas.save_hand_list();
+
+        // Tiny stack undo buffer for reversible scaling jokers, played card perma/lucky flags, and boss blinds.
+        let n_undo = usize::from(plan.undo_joker_len);
+        let mut saved_joker_f64 = [0.0f64; crate::scoring::MAX_UNDO_JOKERS];
+        let mut saved_loyalty = [(crate::card::OptF64::default(), false); crate::scoring::MAX_UNDO_JOKERS];
+        for i in 0..n_undo {
+            let (jid, kind) = plan.undo_jokers[i];
+            match kind {
+                crate::joker::UndoKind::Mult => {
+                    if let Some(c) = self.gs.areas.card(jid) {
+                        saved_joker_f64[i] = c.ability.mult;
+                    }
+                }
+                crate::joker::UndoKind::XMult => {
+                    if let Some(c) = self.gs.areas.card(jid) {
+                        saved_joker_f64[i] = c.ability.x_mult;
+                    }
+                }
+                crate::joker::UndoKind::ExtraChips => {
+                    saved_joker_f64[i] = self.extra_num(jid, "chips");
+                }
+                crate::joker::UndoKind::Loyalty => {
+                    if let Some(c) = self.gs.areas.card(jid) {
+                        saved_loyalty[i] = (c.ability.loyalty_remaining, c.juice);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let save_played = plan.undo_played_perma || has_lucky;
+        let mut saved_played_ids = [0u32; 5];
+        let mut saved_played_perma = [0.0f64; 5];
+        let mut saved_played_lucky = [false; 5];
+        let n_played = sorted_pos.len();
+        if save_played {
+            let hand = self.gs.areas.hand();
+            for (i, &pos) in sorted_pos.iter().enumerate() {
+                let c = &hand[pos];
+                saved_played_ids[i] = c.sort_id;
+                saved_played_perma[i] = c.ability.perma_bonus;
+                saved_played_lucky[i] = c.lucky_trigger;
+            }
+        }
+        let old_dollars = if plan.undo_blind { self.gs.dollars } else { 0.0 };
+        let (old_eye_len, old_mouth) = if plan.undo_blind {
+            match self.gs.blind.as_ref() {
+                Some(b) => (b.eye_hands.len(), b.mouth_hand),
+                None => (0, None),
+            }
+        } else {
+            (0, None)
+        };
 
         if let Some(b) = self.gs.blind.as_mut() {
             b.triggered = false;
         }
-        self.clear_forced_selection();
+        // `plan.can_score_only` already verified no playing card carries `forced_selection`.
         self.rt.state = LuaState::HandPlayed;
         self.rt.state_complete = true;
         self.gs.current_round.hands_left += -1.0;
@@ -505,6 +565,82 @@ impl Game {
             None => Err(StepError::Illegal("a play recorded no last_score".into())),
         };
 
+        // Restore all temporary writes to leave `self` bit-for-bit identical.
+        // Read-only diff check before `card_mut` avoids Arc COW when a joker/card did not mutate.
+        if save_played {
+            for i in 0..n_played {
+                let pid = saved_played_ids[i];
+                let changed = self.gs.areas.card(pid).is_some_and(|c| {
+                    (plan.undo_played_perma
+                        && c.ability.perma_bonus.to_bits() != saved_played_perma[i].to_bits())
+                        || (has_lucky && c.lucky_trigger != saved_played_lucky[i])
+                });
+                if changed && let Some(c) = self.gs.areas.card_mut(pid) {
+                    if plan.undo_played_perma {
+                        c.ability.perma_bonus = saved_played_perma[i];
+                    }
+                    if has_lucky {
+                        c.lucky_trigger = saved_played_lucky[i];
+                    }
+                }
+            }
+        }
+        for i in 0..n_undo {
+            let (jid, kind) = plan.undo_jokers[i];
+            match kind {
+                crate::joker::UndoKind::Mult => {
+                    if self
+                        .gs
+                        .areas
+                        .card(jid)
+                        .is_some_and(|c| c.ability.mult.to_bits() != saved_joker_f64[i].to_bits())
+                        && let Some(c) = self.gs.areas.card_mut(jid)
+                    {
+                        c.ability.mult = saved_joker_f64[i];
+                    }
+                }
+                crate::joker::UndoKind::XMult => {
+                    if self
+                        .gs
+                        .areas
+                        .card(jid)
+                        .is_some_and(|c| c.ability.x_mult.to_bits() != saved_joker_f64[i].to_bits())
+                        && let Some(c) = self.gs.areas.card_mut(jid)
+                    {
+                        c.ability.x_mult = saved_joker_f64[i];
+                    }
+                }
+                crate::joker::UndoKind::ExtraChips => {
+                    if self.extra_num(jid, "chips").to_bits() != saved_joker_f64[i].to_bits() {
+                        self.set_extra_num(jid, "chips", saved_joker_f64[i]);
+                    }
+                }
+                crate::joker::UndoKind::Loyalty => {
+                    if self.gs.areas.card(jid).is_some_and(|c| {
+                        c.ability.loyalty_remaining != saved_loyalty[i].0
+                            || c.juice != saved_loyalty[i].1
+                    }) && let Some(c) = self.gs.areas.card_mut(jid)
+                    {
+                        c.ability.loyalty_remaining = saved_loyalty[i].0;
+                        c.juice = saved_loyalty[i].1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if plan.undo_blind {
+            self.gs.dollars = old_dollars;
+            if let Some(b) = self.gs.blind.as_mut() {
+                b.eye_hands.truncate(old_eye_len);
+                b.mouth_hand = old_mouth;
+            }
+        }
+        if plan.undo_queue {
+            self.rt.consumeable_buffer = old_cons_buf;
+        }
+        if !self.rt.queue.is_empty() {
+            self.rt.queue.clear();
+        }
         self.gs.areas.restore_hand_from_play(saved_hand);
         self.gs.current_round.hands_left = old_hands_left;
         if let (Some(b), Some(tr)) = (self.gs.blind.as_mut(), old_triggered) {
@@ -600,7 +736,7 @@ impl Game {
             if let Some(b) = self.gs.blind.as_mut() {
                 b.triggered = false;
             }
-            self.clear_forced_selection();
+            // `plan.can_score_only` already verified no playing card carries `forced_selection`.
             self.rt.state = LuaState::HandPlayed;
             self.rt.state_complete = true;
             self.gs.current_round.hands_left += -1.0;

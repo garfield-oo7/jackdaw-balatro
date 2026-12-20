@@ -230,37 +230,90 @@ fn score_hooks_for(key: &str) -> u16 {
     }
 }
 
-/// [`Dispatch`] and its scoring hook mask, by center index.
-static DISPATCH: std::sync::LazyLock<Vec<(Dispatch, u16)>> = std::sync::LazyLock::new(|| {
-    jackdaw_data::CENTERS
-        .iter()
-        .map(|c| {
-            if c.set != CenterSet::Joker {
-                return (Dispatch::Passive, 0);
-            }
-            let uses_hands = if c
-                .config("type")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| HandType::from_name(s).is_some())
-            {
-                HOOK_USES_HANDS
-            } else {
-                0
-            };
-            match c.key {
-                "j_blueprint" => (Dispatch::Blueprint, HOOK_ALL),
-                "j_brainstorm" => (Dispatch::Brainstorm, HOOK_ALL),
-                key if PASSIVE.contains(&key) => {
-                    (Dispatch::Passive, score_hooks_for(key) | uses_hands)
+/// Undo classification for jokers that set `HOOK_BEFORE | HOOK_MUTATES_SCORE`, allowing
+/// `Game::score_play_with_plan` to run in-place and restore only the tiny scalar fields mutated
+/// during `evaluate_play_score_only` instead of cloning the full `Game`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UndoKind {
+    Clean,
+    Mult,
+    XMult,
+    ExtraChips,
+    Loyalty,
+    QueueOnly,
+    PlayedPerma,
+    RollBoundOnly,
+    Copy,
+    Irreversible,
+}
+
+pub(crate) fn center_undo_kind(center: CenterId) -> UndoKind {
+    let hooks = center_score_hooks(center);
+    if (hooks & (HOOK_BEFORE | HOOK_MUTATES_SCORE)) == 0 {
+        return UndoKind::Clean;
+    }
+    match center.key() {
+        "j_ride_the_bus" | "j_green_joker" | "j_trousers" => UndoKind::Mult,
+        "j_obelisk" | "j_lucky_cat" => UndoKind::XMult,
+        "j_square" | "j_runner" | "j_wee" => UndoKind::ExtraChips,
+        "j_loyalty_card" => UndoKind::Loyalty,
+        "j_ticket" | "j_rough_gem" | "j_todo_list" | "j_matador" | "j_superposition"
+        | "j_seance" | "j_vagabond" => UndoKind::QueueOnly,
+        "j_hiker" => UndoKind::PlayedPerma,
+        "j_misprint" | "j_bloodstone" | "j_business" | "j_reserved_parking" | "j_space"
+        | "j_8_ball" => UndoKind::RollBoundOnly,
+        "j_blueprint" | "j_brainstorm" => UndoKind::Copy,
+        _ => UndoKind::Irreversible,
+    }
+}
+
+/// Precomputed `config.type` requirement for [`Game::joker_main_shared`], eliminating per-combo
+/// `config("type")` + `HandType::from_name` linear string scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandTypeReq {
+    /// No `config.type` (or empty string): `type_ok(any)` is `any`.
+    Empty,
+    /// Valid `HandType` name in `config.type`: `type_ok(_)` is `ctx.has_hand(h)`.
+    Hand(HandType),
+    /// Non-empty unrecognized `config.type`: `type_ok(_)` is always `false`.
+    Invalid,
+}
+
+/// [`Dispatch`], scoring hook mask, and precomputed `config.type` requirement, by center index.
+static DISPATCH: std::sync::LazyLock<Vec<(Dispatch, u16, HandTypeReq)>> =
+    std::sync::LazyLock::new(|| {
+        jackdaw_data::CENTERS
+            .iter()
+            .map(|c| {
+                if c.set != CenterSet::Joker {
+                    return (Dispatch::Passive, 0, HandTypeReq::Empty);
                 }
-                key => match lookup(key) {
-                    Some(f) => (Dispatch::Calc(f), score_hooks_for(key) | uses_hands),
-                    None => (Dispatch::Unported, HOOK_ALL),
-                },
-            }
-        })
-        .collect()
-});
+                let req = match c.config("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "" => HandTypeReq::Empty,
+                    s => match HandType::from_name(s) {
+                        Some(h) => HandTypeReq::Hand(h),
+                        None => HandTypeReq::Invalid,
+                    },
+                };
+                let uses_hands = if matches!(req, HandTypeReq::Hand(_)) {
+                    HOOK_USES_HANDS
+                } else {
+                    0
+                };
+                match c.key {
+                    "j_blueprint" => (Dispatch::Blueprint, HOOK_ALL, req),
+                    "j_brainstorm" => (Dispatch::Brainstorm, HOOK_ALL, req),
+                    key if PASSIVE.contains(&key) => {
+                        (Dispatch::Passive, score_hooks_for(key) | uses_hands, req)
+                    }
+                    key => match lookup(key) {
+                        Some(f) => (Dispatch::Calc(f), score_hooks_for(key) | uses_hands, req),
+                        None => (Dispatch::Unported, HOOK_ALL, req),
+                    },
+                }
+            })
+            .collect()
+    });
 
 fn dispatch(center: CenterId) -> Dispatch {
     DISPATCH[usize::from(center.0)].0
@@ -269,6 +322,11 @@ fn dispatch(center: CenterId) -> Dispatch {
 #[inline]
 pub(crate) fn center_score_hooks(center: CenterId) -> u16 {
     DISPATCH[usize::from(center.0)].1
+}
+
+#[inline]
+fn center_hand_type_req(center: CenterId) -> HandTypeReq {
+    DISPATCH[usize::from(center.0)].2
 }
 
 /// Jokers with no branch of their own in `calculate_joker`: their effects are passive
@@ -444,14 +502,11 @@ impl Game {
             return self.loyalty_card(id, ctx);
         }
         let a = &card.ability;
-        let hand_type = card
-            .center()
-            .config("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let type_ok = |any: bool| match HandType::from_name(hand_type) {
-            Some(h) => ctx.has_hand(h),
-            None => any && hand_type.is_empty(),
+        let req = center_hand_type_req(card.center);
+        let type_ok = |any: bool| match req {
+            HandTypeReq::Hand(h) => ctx.has_hand(h),
+            HandTypeReq::Empty => any,
+            HandTypeReq::Invalid => false,
         };
         if name != "Seeing Double" && a.x_mult > 1.0 && type_ok(true) {
             return Some(Effect {
