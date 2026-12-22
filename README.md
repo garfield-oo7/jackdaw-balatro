@@ -1,3 +1,25 @@
+> **This is my fork of [TylerFlar/jackdaw-balatro](https://github.com/TylerFlar/jackdaw-balatro)**, a bit-exact Balatro simulator in Rust with a Python interface, built for reinforcement learning. Tyler Flar designed and wrote the simulator. The upstream repository was archived on 16 December 2026 at v1.3.0. I train my agents on it in [balatro-rl](https://github.com/garfield-oo7/balatro-rl).
+
+### What I contributed upstream
+
+All 12 of my pull requests were merged. The speed-ups are my own measurements from each PR, taken by alternating old and new runs. The performance PRs did not change any game result.
+
+- **Faster Rust engine and environments** ([#39](https://github.com/TylerFlar/jackdaw-balatro/pull/39), [#40](https://github.com/TylerFlar/jackdaw-balatro/pull/40), [#41](https://github.com/TylerFlar/jackdaw-balatro/pull/41)): a card arena, a purpose-built thread pool and profile-guided release wheels. With 64 environments on 4 threads, `BalatroVectorEnv` went from 138k to 604k steps/s across the three (4-core VM, medians). The maintainer fixed review findings in [#42](https://github.com/TylerFlar/jackdaw-balatro/pull/42) and [#44](https://github.com/TylerFlar/jackdaw-balatro/pull/44).
+- **Observations that don't leak hidden cards** ([#25](https://github.com/TylerFlar/jackdaw-balatro/issues/25), [#30](https://github.com/TylerFlar/jackdaw-balatro/pull/30), [#55](https://github.com/TylerFlar/jackdaw-balatro/pull/55)): I found that face-down cards could be read from the observation and fixed it. #55 was opt-in; the maintainer then made it the only observation ([#59](https://github.com/TylerFlar/jackdaw-balatro/pull/59)).
+- **Action table fix** ([#49](https://github.com/TylerFlar/jackdaw-balatro/issues/49), [#50](https://github.com/TylerFlar/jackdaw-balatro/pull/50)): no more illegal consumable targets under The Cerulean Bell. The maintainer simplified my rule in [#51](https://github.com/TylerFlar/jackdaw-balatro/pull/51).
+- **Analysis API** ([#46](https://github.com/TylerFlar/jackdaw-balatro/pull/46)): lowest and highest score for a play with random effects, and what-if boards without a snapshot round trip.
+- **Regression tests** for a joker-slot bug in the original game that the engine copies on purpose ([#45](https://github.com/TylerFlar/jackdaw-balatro/pull/45)).
+- **Earlier Python engine** ([#26](https://github.com/TylerFlar/jackdaw-balatro/pull/26) to [#29](https://github.com/TylerFlar/jackdaw-balatro/pull/29)): behaviour-equivalence tests, about 2x Gym throughput (880 to 1,710 steps/s) and 3.4x faster RNG seeding. Upstream replaced that engine with the Rust one soon after.
+
+### Only on this fork
+
+- **[`dev`](https://github.com/garfield-oo7/jackdaw-balatro/tree/dev), tagged [v1.3.1](https://github.com/garfield-oo7/jackdaw-balatro/tree/v1.3.1)**: four performance PRs on top of 1.3.0, with the same game results. As measured in those PRs against 1.3.0, snapshot export is 3.3x faster and import 3.8x ([#1](https://github.com/garfield-oo7/jackdaw-balatro/pull/1)), setting a what-if hand on a reused copy is 5.2x faster ([#2](https://github.com/garfield-oo7/jackdaw-balatro/pull/2)), and `Game::clone` is 3.1x faster ([#4](https://github.com/garfield-oo7/jackdaw-balatro/pull/4)). Full rollouts gain 11 to 13% ([#3](https://github.com/garfield-oo7/jackdaw-balatro/pull/3) and #4 together).
+- **[`perf/v1.3.0-turbo`](https://github.com/garfield-oo7/jackdaw-balatro/tree/perf/v1.3.0-turbo)**: experimental score-only evaluation for search, which scores a play in place and undoes it instead of cloning the game. It has no published benchmark yet.
+
+The upstream README follows unchanged.
+
+---
+
 <div align="center">
   <h1>Jackdaw</h1>
   <div><img src="docs/jackdaw.png" alt="Jackdaw Logo" width="300" height="300"/></div>
