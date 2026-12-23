@@ -1,4 +1,4 @@
-> **This is my fork of [TylerFlar/jackdaw-balatro](https://github.com/TylerFlar/jackdaw-balatro)**, a bit-exact Balatro simulator in Rust with a Python interface, built for reinforcement learning. Tyler Flar designed and wrote the simulator. The upstream repository was archived on 16 December 2026 at v1.3.0. I train my agents on it in [balatro-rl](https://github.com/garfield-oo7/balatro-rl).
+> **This is my fork of [TylerFlar/jackdaw-balatro](https://github.com/TylerFlar/jackdaw-balatro)**, a bit-exact Balatro simulator in Rust with a Python interface, built for reinforcement learning. Tyler Flar designed and wrote the simulator. The upstream repository was archived on 16 December 2026 at v1.3.0. I train my agents on it in [balatro_rl](https://github.com/garfield-oo7/balatro_rl).
 
 ### What I contributed upstream
 
